@@ -3,6 +3,7 @@
 package singebpf
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -43,8 +44,10 @@ type (
 	SelfBypassCgroupConfig         = core.SelfBypassCgroupConfig
 	SelfBypassMode                 = core.SelfBypassMode
 	SelfBypassDiagnostics          = core.SelfBypassDiagnostics
+	SelfBypassFallbackAttempt      = core.SelfBypassFallbackAttempt
 	SocketRegistration             = core.SocketRegistration
 	ProcessSocketOwner             = core.ProcessSocketOwner
+	ProcessTrackerStats            = core.ProcessTrackerStats
 	ProcessTracker                 = core.ProcessTracker
 	LocalRouteSet                  = core.LocalRouteSet
 	KernelProbeMode                = core.KernelProbeMode
@@ -59,8 +62,10 @@ type (
 	RuntimeResources               = core.RuntimeResources
 	MapCategory                    = core.MapCategory
 	MapOccupancy                   = core.MapOccupancy
+	MapEntryCount                  = core.MapEntryCount
 	MapOccupancyReport             = core.MapOccupancyReport
 	UDPStateDiagnostics            = core.UDPStateDiagnostics
+	CgroupDiagnostics              = core.CgroupDiagnostics
 	UDPReleaseEvent                = core.UDPReleaseEvent
 	UDPRecoverySweepResult         = core.UDPRecoverySweepResult
 )
@@ -663,4 +668,10 @@ func (b *SelfBypass) RuntimeResources() RuntimeResources {
 // InspectRuntimeResources inspects only the IDs supplied by resource owners.
 func InspectRuntimeResources(owners ...RuntimeResources) RuntimeState {
 	return core.InspectRuntimeResources(owners...)
+}
+
+// InspectRuntimeResourcesContext performs cancellable, bounded inspection of
+// owned resources. Incomplete scans report partial_scan, never healthy zeroes.
+func InspectRuntimeResourcesContext(ctx context.Context, owners ...RuntimeResources) RuntimeState {
+	return core.InspectRuntimeResourcesContext(ctx, owners...)
 }

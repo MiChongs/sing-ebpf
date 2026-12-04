@@ -20,6 +20,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestSelfBypassFallbackAttemptsAreBoundedSnapshots(t *testing.T) {
+	bypass := &SelfBypass{}
+	for range maxSelfBypassFallbackAttempts + 2 {
+		bypass.recordFallbackAttemptLocked("cgroup_addr", "attach", "unavailable", errors.New(string(make([]byte, 512))))
+	}
+	diagnostics := bypass.Diagnostics()
+	if len(diagnostics.FallbackAttempts) != maxSelfBypassFallbackAttempts {
+		t.Fatalf("unbounded attempts: %d", len(diagnostics.FallbackAttempts))
+	}
+	if len(diagnostics.FallbackAttempts[0].Detail) > maxSelfBypassFallbackDetail+3 {
+		t.Fatal("unbounded failure detail")
+	}
+	diagnostics.FallbackAttempts[0].Reason = "changed"
+	if bypass.Diagnostics().FallbackAttempts[0].Reason != "unavailable" {
+		t.Fatal("diagnostics mutated fallback history")
+	}
+}
+
 func TestProcessCgroupExclusive(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "cgroup.procs")
@@ -291,7 +309,7 @@ func TestSelfBypassLifecycleDimensions(t *testing.T) {
 	if !bypass.NeedsUserspaceRegistration() || !bypass.NeedsUserspaceUnregister() {
 		t.Fatal("default self-bypass lifecycle does not own userspace registration")
 	}
-	bypass.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerSocketCreate, selfBypassCleanupSocketRelease)
+	bypass.applySelfBypassPathLocked(selfBypassCgroupSocketPath)
 	diagnostics := bypass.Diagnostics()
 	if diagnostics.DecisionBackend != selfBypassDecisionCgroupTGID ||
 		diagnostics.ProducerBackend != selfBypassProducerSocketCreate ||
@@ -303,11 +321,43 @@ func TestSelfBypassLifecycleDimensions(t *testing.T) {
 	}
 }
 
+func TestSelfBypassResolvedPathsKeepLifecycleDimensionsTogether(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       selfBypassPath
+		register   bool
+		unregister bool
+	}{
+		{"userspace", selfBypassUserspacePath, true, true},
+		{"cgroup socket", selfBypassCgroupSocketPath, false, false},
+		{"cgroup address", selfBypassCgroupAddressPath, true, true},
+		{"cgroup address release", selfBypassCgroupAddressReleasePath, false, false},
+		{"direct tgid", selfBypassDirectTGIDPath, false, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			bypass := &SelfBypass{}
+			bypass.applySelfBypassPathLocked(test.path)
+			diagnostics := bypass.Diagnostics()
+			if diagnostics.DecisionBackend != test.path.decision ||
+				diagnostics.ProducerBackend != test.path.producer ||
+				diagnostics.VisibilityBackend != test.path.visibility ||
+				diagnostics.CleanupBackend != test.path.cleanup ||
+				diagnostics.ReclaimBackend != test.path.reclaim {
+				t.Fatalf("resolved path drifted: %+v", diagnostics)
+			}
+			if bypass.NeedsUserspaceRegistration() != test.register || bypass.NeedsUserspaceUnregister() != test.unregister {
+				t.Fatalf("lifecycle ownership drifted: registration=%v unregister=%v", bypass.NeedsUserspaceRegistration(), bypass.NeedsUserspaceUnregister())
+			}
+		})
+	}
+}
+
 func TestSelfBypassStorageActivationUsesActualProducer(t *testing.T) {
 	storage := &CiliumEBPF.Map{}
 	cgroup := &SelfBypass{storage: storage, storageProducer: true}
 	cgroup.mode.Store(uint32(SelfBypassCgroupSocket))
-	cgroup.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerSocketCreate, selfBypassCleanupSocketRelease)
+	cgroup.applySelfBypassPathLocked(selfBypassCgroupSocketPath)
 	cgroup.ActivateStorage()
 	if diagnostics := cgroup.Diagnostics(); diagnostics.VisibilityBackend != selfBypassVisibilitySKStorage ||
 		diagnostics.ProducerBackend != selfBypassProducerSocketCreate ||
@@ -317,7 +367,7 @@ func TestSelfBypassStorageActivationUsesActualProducer(t *testing.T) {
 	}
 	address := &SelfBypass{storage: storage, storageProducer: true}
 	address.mode.Store(uint32(SelfBypassCgroupSocketAddr))
-	address.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerUserspace, selfBypassCleanupUserspace)
+	address.applySelfBypassPathLocked(selfBypassCgroupAddressPath)
 	address.ActivateStorage()
 	if diagnostics := address.Diagnostics(); diagnostics.ProducerBackend != selfBypassProducerCgroupAddr ||
 		diagnostics.CleanupBackend != selfBypassCleanupSKStorage ||
@@ -326,13 +376,54 @@ func TestSelfBypassStorageActivationUsesActualProducer(t *testing.T) {
 	}
 
 	userspace := &SelfBypass{storage: storage}
-	userspace.setPathDiagnostics(selfBypassDecisionUserspace, selfBypassProducerUserspace, selfBypassCleanupUserspace)
+	userspace.applySelfBypassPathLocked(selfBypassUserspacePath)
 	userspace.ActivateStorage()
 	if diagnostics := userspace.Diagnostics(); diagnostics.VisibilityBackend != selfBypassVisibilitySKStorage ||
 		diagnostics.ProducerBackend != selfBypassProducerUserspace ||
 		diagnostics.CleanupBackend != selfBypassCleanupSKStorage ||
 		!userspace.NeedsUserspaceRegistration() || !userspace.NeedsUserspaceUnregister() {
 		t.Fatalf("unexpected userspace storage lifecycle: %+v", diagnostics)
+	}
+}
+
+func TestSelfBypassPathCombinationMatrix(t *testing.T) {
+	storage := &CiliumEBPF.Map{}
+	tests := []struct {
+		name              string
+		mode              SelfBypassMode
+		path              selfBypassPath
+		storageProducer   bool
+		storageDecision   string
+		storageProducerID string
+		register          bool
+		unregister        bool
+	}{
+		{"userspace", SelfBypassUserspace, selfBypassUserspacePath, false, selfBypassDecisionUserspace, selfBypassProducerUserspace, true, true},
+		{"cgroup socket", SelfBypassCgroupSocket, selfBypassCgroupSocketPath, true, selfBypassDecisionCgroupTGID, selfBypassProducerSocketCreate, false, false},
+		{"cgroup address", SelfBypassCgroupSocketAddr, selfBypassCgroupAddressPath, true, selfBypassDecisionCgroupTGID, selfBypassProducerCgroupAddr, true, true},
+		{"cgroup address release", SelfBypassCgroupSocketAddrRelease, selfBypassCgroupAddressReleasePath, true, selfBypassDecisionCgroupTGID, selfBypassProducerCgroupAddr, false, false},
+		{"userspace release", SelfBypassUserspaceRelease, selfBypassUserspaceReleasePath, false, selfBypassDecisionUserspace, selfBypassProducerUserspace, true, true},
+		{"direct tgid", SelfBypassDirectTGID, selfBypassDirectTGIDPath, false, selfBypassDecisionDirectTGID, selfBypassProducerNone, false, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			bypass := &SelfBypass{storage: storage, storageProducer: test.storageProducer}
+			bypass.mode.Store(uint32(test.mode))
+			bypass.applySelfBypassPathLocked(test.path)
+			bypass.ActivateStorage()
+			diagnostics := bypass.Diagnostics()
+			if diagnostics.DecisionBackend != test.storageDecision || diagnostics.ProducerBackend != test.storageProducerID ||
+				bypass.NeedsUserspaceRegistration() != test.register || bypass.NeedsUserspaceUnregister() != test.unregister {
+				t.Fatalf("storage path ownership drifted: %+v registration=%v unregister=%v", diagnostics, bypass.NeedsUserspaceRegistration(), bypass.NeedsUserspaceUnregister())
+			}
+			if test.mode == SelfBypassDirectTGID {
+				if diagnostics.VisibilityBackend != selfBypassVisibilityDirectTGID || diagnostics.CleanupBackend != selfBypassCleanupNone {
+					t.Fatalf("direct TGID unexpectedly selected storage: %+v", diagnostics)
+				}
+			} else if diagnostics.VisibilityBackend != selfBypassVisibilitySKStorage || diagnostics.CleanupBackend != selfBypassCleanupSKStorage {
+				t.Fatalf("storage path was not activated: %+v", diagnostics)
+			}
+		})
 	}
 }
 
@@ -354,7 +445,10 @@ func TestSelfBypassStorageSelectionRequiresCurrentReader(t *testing.T) {
 func TestSelfBypassStorageFallbackRestoresCookieDiagnostics(t *testing.T) {
 	bypass := &SelfBypass{storageRequested: true}
 	bypass.mode.Store(uint32(SelfBypassCgroupSocket))
-	bypass.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerUserspace, selfBypassCleanupSKStorage)
+	storagePath := selfBypassCgroupSocketPath
+	storagePath.visibility = selfBypassVisibilitySKStorage
+	storagePath.cleanup = selfBypassCleanupSKStorage
+	bypass.applySelfBypassPathLocked(storagePath)
 	bypass.setStorageFallback("tc_storage_object_load_failed")
 	diagnostics := bypass.Diagnostics()
 	if diagnostics.VisibilityBackend != selfBypassVisibilityCookieHash ||

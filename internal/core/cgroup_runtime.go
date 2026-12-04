@@ -54,15 +54,66 @@ type UDPStateDiagnostics struct {
 	ReleaseProgram        string `json:"release_program,omitempty"`
 }
 
+// CgroupDiagnostics is a coherent snapshot of the loaded cgroup mechanism.
+// Collecting it performs no probing, map iteration or per-CPU counter reads.
+type CgroupDiagnostics struct {
+	Closed     bool
+	Path       string
+	AttachMode string
+	UDPTime    string
+	UDPStorage string
+	UDP        UDPStateDiagnostics
+}
+
+func (b *CgroupBackend) Diagnostics() CgroupDiagnostics {
+	if b == nil {
+		return CgroupDiagnostics{Closed: true, AttachMode: "disabled", UDPTime: "disabled", UDPStorage: "disabled"}
+	}
+	b.access.RLock()
+	defer b.access.RUnlock()
+	result := CgroupDiagnostics{
+		Closed: b.runtime == nil, Path: b.cgroupPath, AttachMode: "disabled",
+		UDPTime: "disabled", UDPStorage: "disabled", UDP: b.udpStateDiagnosticsLocked(),
+	}
+	if b.runtime == nil {
+		return result
+	}
+	for slot, mode := range b.runtime.attach_modes {
+		if mode == "" || !b.runtime.attached[slot] {
+			continue
+		}
+		if result.AttachMode == "disabled" {
+			result.AttachMode = mode
+		} else if result.AttachMode != mode {
+			result.AttachMode = "mixed"
+		}
+	}
+	if b.runtime.enable_udp {
+		result.UDPTime = "precise"
+		if b.runtime.coarse_time_supported {
+			result.UDPTime = "coarse"
+		}
+		result.UDPStorage = "lru"
+		if b.runtime.sk_storage {
+			result.UDPStorage = "socket_storage"
+		}
+	}
+	return result
+}
+
 func (b *CgroupBackend) UDPStateDiagnostics() UDPStateDiagnostics {
 	result := UDPStateDiagnostics{State: cgroupUDPStateFull, RecoveryMode: "reverse_index", RecoveryConsumeMode: "unknown"}
 	if b == nil {
 		result.State = cgroupUDPStateRecoveryDegraded
 		return result
 	}
-	result.RecoveryConsumeMode = b.udpRecoveryConsumeModeString()
 	b.access.RLock()
 	defer b.access.RUnlock()
+	return b.udpStateDiagnosticsLocked()
+}
+
+func (b *CgroupBackend) udpStateDiagnosticsLocked() UDPStateDiagnostics {
+	result := UDPStateDiagnostics{State: cgroupUDPStateFull, RecoveryMode: "reverse_index", RecoveryConsumeMode: b.udpRecoveryConsumeModeString()}
 	if b.runtime == nil || !b.runtime.enable_udp {
 		result.State = cgroupUDPCleanupDisabled
 		result.CleanupMode = cgroupUDPCleanupDisabled
@@ -94,14 +145,6 @@ func (b *CgroupBackend) UDPStateDiagnostics() UDPStateDiagnostics {
 		result.State = cgroupUDPStateTimeoutFallback
 	}
 	return result
-}
-
-// UDPReleasePathDiagnostics reports the actual socket-release notification
-// path without exposing the internal diagnostics structure to callers that
-// only need these three stable fields.
-func (b *CgroupBackend) UDPReleasePathDiagnostics() (observer bool, fallbackReason, program string) {
-	state := b.UDPStateDiagnostics()
-	return state.ReleaseObserver, state.ReleaseFallbackReason, state.ReleaseProgram
 }
 
 func (b *CgroupBackend) udpRecoveryConsumeModeString() string {
@@ -251,8 +294,9 @@ func (b *CgroupBackend) UDPUserspaceCleanupMode() string {
 
 // UDPReleaseNotificationDrops returns the number of socket-release events
 // that could not be submitted because the optional ring buffer was full.
-// It is read only when diagnostics are requested and does not add polling or
-// userspace work to the normal data path.
+// Diagnostics read it on demand; recovery watchdogs may also sample it at low
+// frequency so loss triggers a bounded scan without scanning during healthy
+// ring-buffer operation.
 func (b *CgroupBackend) UDPReleaseNotificationDrops() (uint64, error) {
 	return b.UDPReleaseStat(CgroupUDPStatReleaseNotificationDrops)
 }
@@ -270,8 +314,9 @@ const (
 	CgroupUDPStatUDPRecoveryFailure
 )
 
-// UDPReleaseStat reads one aggregated per-CPU cgroup admission counter. It is
-// diagnostic-only and never runs from a packet or maintenance path.
+// UDPReleaseStat reads one aggregated per-CPU cgroup admission counter. Most
+// callers are diagnostics; the recovery watchdog also samples the release-drop
+// counter at low frequency so healthy ring-buffer operation needs no map scan.
 func (b *CgroupBackend) UDPReleaseStat(stat CgroupUDPStat) (uint64, error) {
 	if b == nil {
 		return 0, unix.EOPNOTSUPP

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	CiliumEBPF "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -25,9 +26,8 @@ import (
 )
 
 const (
-	// Socket-cookie entries are short-lived runtime state. The LRU fallback
-	// bounds stale entries, so use a smaller default while retaining room for
-	// normal concurrent sockets.
+	// Socket-cookie entries are short-lived runtime state reclaimed by socket
+	// release or userspace unregister, with closed-socket reclamation as fallback.
 	selfBypassSocketCapacity        = 16384
 	CompactSelfBypassSocketCapacity = 8192
 )
@@ -65,6 +65,7 @@ type SelfBypass struct {
 	reclaimBackend    string
 	attachmentBackend string
 	fallbackReason    string
+	fallbackAttempts  []SelfBypassFallbackAttempt
 	reclaimAttempts   atomic.Uint64
 	reclaimedSockets  atomic.Uint64
 	reclaimFailures   atomic.Uint64
@@ -152,7 +153,24 @@ type SelfBypassDiagnostics struct {
 	ReclaimLastAt     int64  `json:"reclaim_last_at,omitempty"`
 	StorageWriteFails uint64 `json:"storage_write_failures"`
 	CookieFallbacks   uint64 `json:"cookie_fallbacks"`
+
+	FallbackAttempts []SelfBypassFallbackAttempt `json:"fallback_attempts,omitempty"`
 }
+
+// SelfBypassFallbackAttempt records one rejected candidate in selection order.
+// Detail is deliberately bounded so verifier logs cannot make diagnostics
+// unbounded or expose an implementation-sized error payload.
+type SelfBypassFallbackAttempt struct {
+	Candidate string `json:"candidate"`
+	Stage     string `json:"stage"`
+	Reason    string `json:"reason"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+const (
+	maxSelfBypassFallbackAttempts = 16
+	maxSelfBypassFallbackDetail   = 240
+)
 
 // SocketRegistration is the lifecycle token returned for a userspace-published
 // socket cookie. A zero value means that the selected producer did not require
@@ -183,6 +201,70 @@ const (
 	// address fields. __bpf_md_ptr is 8-byte aligned, so this offset is stable
 	// on supported 32-bit and 64-bit ABIs.
 	bpfSockAddrSocketOffset = 64
+)
+
+// selfBypassPath is the resolved ownership contract for one running backend.
+// Keeping the fields together prevents fallback branches from updating the
+// decision, producer, visibility and cleanup diagnostics independently.
+type selfBypassPath struct {
+	decision   string
+	producer   string
+	visibility string
+	cleanup    string
+	reclaim    string
+	register   bool
+	unregister bool
+}
+
+var (
+	selfBypassUserspacePath = selfBypassPath{
+		decision:   selfBypassDecisionUserspace,
+		producer:   selfBypassProducerUserspace,
+		visibility: selfBypassVisibilityCookieHash,
+		cleanup:    selfBypassCleanupUserspace,
+		reclaim:    selfBypassReclaimProcFD,
+		register:   true,
+		unregister: true,
+	}
+	selfBypassCgroupSocketPath = selfBypassPath{
+		decision:   selfBypassDecisionCgroupTGID,
+		producer:   selfBypassProducerSocketCreate,
+		visibility: selfBypassVisibilityCookieHash,
+		cleanup:    selfBypassCleanupSocketRelease,
+		reclaim:    "none",
+	}
+	selfBypassCgroupAddressPath = selfBypassPath{
+		decision:   selfBypassDecisionCgroupTGID,
+		producer:   selfBypassProducerCgroupAddr,
+		visibility: selfBypassVisibilityCookieHash,
+		cleanup:    selfBypassCleanupUserspace,
+		reclaim:    selfBypassReclaimProcFD,
+		register:   true,
+		unregister: true,
+	}
+	selfBypassCgroupAddressReleasePath = selfBypassPath{
+		decision:   selfBypassDecisionCgroupTGID,
+		producer:   selfBypassProducerCgroupAddr,
+		visibility: selfBypassVisibilityCookieHash,
+		cleanup:    selfBypassCleanupSocketRelease,
+		reclaim:    "none",
+	}
+	selfBypassUserspaceReleasePath = selfBypassPath{
+		decision:   selfBypassDecisionUserspace,
+		producer:   selfBypassProducerUserspace,
+		visibility: selfBypassVisibilityCookieHash,
+		cleanup:    selfBypassCleanupUserspace,
+		reclaim:    selfBypassReclaimProcFD,
+		register:   true,
+		unregister: true,
+	}
+	selfBypassDirectTGIDPath = selfBypassPath{
+		decision:   selfBypassDecisionDirectTGID,
+		producer:   selfBypassProducerNone,
+		visibility: selfBypassVisibilityDirectTGID,
+		cleanup:    selfBypassCleanupNone,
+		reclaim:    "none",
+	}
 )
 
 // CleanupMode reports how entries in the self-bypass map are removed.
@@ -334,23 +416,34 @@ func (b *SelfBypass) ActivateStorage() {
 		return
 	}
 	b.storageActive = true
-	b.visibilityBackend = selfBypassVisibilitySKStorage
-	b.cleanupBackend = selfBypassCleanupSKStorage
 	if b.storageProducer {
-		if b.mode.Load() == uint32(SelfBypassCgroupSocketAddr) {
+		switch SelfBypassMode(b.mode.Load()) {
+		case SelfBypassCgroupSocketAddr:
 			// Address hooks own publication, while userspace still removes the
 			// cookie shadow when sock_release is unavailable.
-			b.producerBackend = selfBypassProducerCgroupAddr
-			b.reclaimBackend = selfBypassReclaimProcFD
-			b.setLifecycleNeeds(true, true)
+			path := selfBypassCgroupAddressPath
+			path.visibility = selfBypassVisibilitySKStorage
+			path.cleanup = selfBypassCleanupSKStorage
+			b.applySelfBypassPathLocked(path)
+		case SelfBypassCgroupSocketAddrRelease:
+			path := selfBypassCgroupAddressReleasePath
+			path.visibility = selfBypassVisibilitySKStorage
+			path.cleanup = selfBypassCleanupSKStorage
+			b.applySelfBypassPathLocked(path)
+		default:
+			path := selfBypassCgroupSocketPath
+			path.visibility = selfBypassVisibilitySKStorage
+			path.cleanup = selfBypassCleanupSKStorage
+			b.applySelfBypassPathLocked(path)
 		}
 		return
 	}
 	// A non-exclusive cgroup cannot safely publish metadata for only this
 	// process. Userspace writes storage through the live socket FD instead.
-	b.producerBackend = selfBypassProducerUserspace
-	b.reclaimBackend = selfBypassReclaimProcFD
-	b.setLifecycleNeeds(true, true)
+	path := selfBypassUserspacePath
+	path.visibility = selfBypassVisibilitySKStorage
+	path.cleanup = selfBypassCleanupSKStorage
+	b.applySelfBypassPathLocked(path)
 }
 
 func (b *SelfBypass) setStorageFallback(reason string) {
@@ -364,7 +457,7 @@ func (b *SelfBypass) setStorageFallback(reason string) {
 		if b.storageProducer {
 			if err := b.rollbackStorageProducerLocked(); err != nil {
 				b.mode.Store(uint32(SelfBypassUserspace))
-				b.setPathDiagnostics(selfBypassDecisionUserspace, selfBypassProducerUserspace, selfBypassCleanupUserspace)
+				b.applySelfBypassPathLocked(selfBypassUserspacePath)
 				reason = "tc_storage_writer_rollback_failed"
 				mode = SelfBypassUserspace
 			}
@@ -373,19 +466,43 @@ func (b *SelfBypass) setStorageFallback(reason string) {
 		b.storageRequested = false
 		_ = b.closeStorageLocked()
 		b.fallbackReason = reason
+		b.recordFallbackAttemptLocked("sk_storage", "representative_object_load", reason, nil)
 	}
+}
+
+func (b *SelfBypass) recordFallbackAttemptLocked(candidate, stage, reason string, err error) {
+	if len(b.fallbackAttempts) >= maxSelfBypassFallbackAttempts {
+		return
+	}
+	detail := ""
+	if err != nil {
+		detail = strings.Join(strings.Fields(err.Error()), " ")
+		if len(detail) > maxSelfBypassFallbackDetail {
+			detail = detail[:maxSelfBypassFallbackDetail]
+			for !utf8.ValidString(detail) {
+				detail = detail[:len(detail)-1]
+			}
+			detail += "..."
+		}
+	}
+	b.fallbackAttempts = append(b.fallbackAttempts, SelfBypassFallbackAttempt{
+		Candidate: candidate,
+		Stage:     stage,
+		Reason:    reason,
+		Detail:    detail,
+	})
 }
 
 func (b *SelfBypass) setCookiePathDiagnosticsLocked(mode SelfBypassMode) {
 	switch mode {
 	case SelfBypassCgroupSocket:
-		b.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerSocketCreate, selfBypassCleanupSocketRelease)
+		b.applySelfBypassPathLocked(selfBypassCgroupSocketPath)
 	case SelfBypassCgroupSocketAddrRelease:
-		b.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerCgroupAddr, selfBypassCleanupSocketRelease)
+		b.applySelfBypassPathLocked(selfBypassCgroupAddressReleasePath)
 	case SelfBypassCgroupSocketAddr:
-		b.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerUserspace, selfBypassCleanupUserspace)
+		b.applySelfBypassPathLocked(selfBypassCgroupAddressPath)
 	default:
-		b.setPathDiagnostics(selfBypassDecisionUserspace, selfBypassProducerUserspace, selfBypassCleanupUserspace)
+		b.applySelfBypassPathLocked(selfBypassUserspacePath)
 	}
 }
 
@@ -402,7 +519,7 @@ func (b *SelfBypass) rollbackStorageProducerLocked() error {
 			err = b.verifyOwnerMetadata(false, b.cgroupConfig, false)
 		}
 		if err == nil {
-			b.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerSocketCreate, selfBypassCleanupSocketRelease)
+			b.applySelfBypassPathLocked(selfBypassCgroupSocketPath)
 		}
 	case SelfBypassCgroupSocketAddr, SelfBypassCgroupSocketAddrRelease:
 		err = b.attachCgroupSocketAddr(b.cgroupPath, b.cgroupConfig, b.cgroupOwnerTGID, -1)
@@ -413,13 +530,11 @@ func (b *SelfBypass) rollbackStorageProducerLocked() error {
 			err = b.attachCgroupRelease(b.cgroupPath, false)
 		}
 		if err == nil {
-			producer := selfBypassProducerCgroupAddr
-			cleanup := selfBypassCleanupSocketRelease
 			if mode == SelfBypassCgroupSocketAddr {
-				producer = selfBypassProducerUserspace
-				cleanup = selfBypassCleanupUserspace
+				b.applySelfBypassPathLocked(selfBypassCgroupAddressPath)
+			} else {
+				b.applySelfBypassPathLocked(selfBypassCgroupAddressReleasePath)
 			}
-			b.setPathDiagnostics(selfBypassDecisionCgroupTGID, producer, cleanup)
 		}
 	default:
 		return nil
@@ -478,26 +593,23 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 		return nil
 	}
 	b.fallbackReason = ""
+	b.fallbackAttempts = nil
 	if config.Direct {
 		ownerTGID, ownerErr := selfBypassOwner()
 		if ownerErr == nil && features.HaveProgramHelper(CiliumEBPF.CGroupSockAddr, asm.FnGetCurrentPidTgid) == nil {
 			config.Direct = false
 			b.directTGID = ownerTGID
 			b.directFallback = config
-			b.decisionBackend = selfBypassDecisionDirectTGID
-			b.producerBackend = selfBypassProducerNone
-			b.visibilityBackend = selfBypassVisibilityDirectTGID
-			b.cleanupBackend = selfBypassCleanupNone
-			b.reclaimBackend = "none"
-			b.attachmentBackend = "none"
-			b.setLifecycleNeeds(false, false)
+			b.applySelfBypassPathLocked(selfBypassDirectTGIDPath)
 			b.mode.Store(uint32(SelfBypassDirectTGID))
 			return nil
 		}
 		if ownerErr != nil {
 			b.fallbackReason = "direct_tgid_owner_unavailable"
+			b.recordFallbackAttemptLocked("direct_tgid", "owner", b.fallbackReason, ownerErr)
 		} else {
 			b.fallbackReason = "direct_tgid_helper_unavailable"
+			b.recordFallbackAttemptLocked("direct_tgid", "helper_probe", b.fallbackReason, nil)
 		}
 	}
 	b.storageRequested = config.EnableSocketStorage
@@ -507,6 +619,7 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 			storageFD = storage.FD()
 		} else {
 			b.fallbackReason = "sk_storage_map_unavailable"
+			b.recordFallbackAttemptLocked("sk_storage", "map_create", b.fallbackReason, storageErr)
 		}
 	}
 	if lenOpenCgroupProgramLinks(b.links) > 0 {
@@ -517,6 +630,7 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 	cgroupPath, err := DetectProcessCgroup2Path()
 	if err != nil {
 		b.fallbackReason = "cgroup_path_unavailable"
+		b.recordFallbackAttemptLocked("cgroup", "path_detect", b.fallbackReason, err)
 		return E.Cause(err, "detect process cgroup v2")
 	}
 	exclusive, exclusiveErr := processCgroupExclusive(cgroupPath)
@@ -535,6 +649,9 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 	} else if exclusiveErr == nil {
 		attachErrors = append(attachErrors, E.New("process cgroup contains other processes"))
 	}
+	if !exclusive {
+		b.recordFallbackAttemptLocked("cgroup_tgid", "ownership", "exclusive_cgroup_unavailable", E.Errors(attachErrors...))
+	}
 	if exclusive {
 		b.cgroupPath = cgroupPath
 		b.cgroupConfig = config
@@ -545,7 +662,7 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 			createReleaseErr = b.verifyOwnerMetadata(false, config, createStorageFD >= 0)
 			if createReleaseErr == nil {
 				b.storageProducer = createStorageFD >= 0
-				b.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerSocketCreate, selfBypassCleanupSocketRelease)
+				b.applySelfBypassPathLocked(selfBypassCgroupSocketPath)
 				b.mode.Store(uint32(SelfBypassCgroupSocket))
 				return nil
 			}
@@ -554,6 +671,7 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 			}
 		}
 		attachErrors = append(attachErrors, createReleaseErr)
+		b.recordFallbackAttemptLocked("cgroup_sock_create", "attach_and_verify", "cgroup_socket_create_unavailable", createReleaseErr)
 		if lenOpenCgroupProgramLinks(b.links) > 0 {
 			return E.Errors(attachErrors...)
 		}
@@ -565,7 +683,7 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 				createReleaseErr = b.verifyOwnerMetadata(false, config, false)
 				if createReleaseErr == nil {
 					b.fallbackReason = "sk_storage_cgroup_writer_unavailable"
-					b.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerSocketCreate, selfBypassCleanupSocketRelease)
+					b.applySelfBypassPathLocked(selfBypassCgroupSocketPath)
 					b.mode.Store(uint32(SelfBypassCgroupSocket))
 					return nil
 				}
@@ -574,6 +692,7 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 				}
 			}
 			attachErrors = append(attachErrors, createReleaseErr)
+			b.recordFallbackAttemptLocked("cgroup_sock_create", "cookie_retry", "sk_storage_cgroup_writer_unavailable", createReleaseErr)
 			if lenOpenCgroupProgramLinks(b.links) > 0 {
 				return E.Errors(attachErrors...)
 			}
@@ -585,16 +704,18 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 			if socketAddrErr == nil {
 				if releaseErr := b.attachCgroupRelease(cgroupPath, false); releaseErr == nil {
 					b.storageProducer = socketAddrStorageFD >= 0
-					b.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerCgroupAddr, selfBypassCleanupSocketRelease)
+					b.applySelfBypassPathLocked(selfBypassCgroupAddressReleasePath)
 					b.mode.Store(uint32(SelfBypassCgroupSocketAddrRelease))
 					return nil
+				} else {
+					b.recordFallbackAttemptLocked("cgroup_addr_release", "release_attach", "socket_release_unavailable", releaseErr)
 				}
 				// Keep the address hooks active and pair them with userspace cookie
 				// registration. The registration wrapper provides exact cleanup;
 				// closed-entry reclamation remains the last-resort safety net.
 				b.fallbackReason = "socket_release_unavailable"
 				b.storageProducer = socketAddrStorageFD >= 0
-				b.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerUserspace, selfBypassCleanupUserspace)
+				b.applySelfBypassPathLocked(selfBypassCgroupAddressPath)
 				b.mode.Store(uint32(SelfBypassCgroupSocketAddr))
 				return nil
 			}
@@ -603,6 +724,7 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 			}
 		}
 		attachErrors = append(attachErrors, socketAddrErr)
+		b.recordFallbackAttemptLocked("cgroup_addr", "attach_and_verify", "cgroup_addr_unavailable", socketAddrErr)
 		if lenOpenCgroupProgramLinks(b.links) > 0 {
 			return E.Errors(attachErrors...)
 		}
@@ -613,12 +735,14 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 				if socketAddrErr == nil {
 					if releaseErr := b.attachCgroupRelease(cgroupPath, false); releaseErr == nil {
 						b.fallbackReason = "sk_storage_cgroup_writer_unavailable"
-						b.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerCgroupAddr, selfBypassCleanupSocketRelease)
+						b.applySelfBypassPathLocked(selfBypassCgroupAddressReleasePath)
 						b.mode.Store(uint32(SelfBypassCgroupSocketAddrRelease))
 						return nil
+					} else {
+						b.recordFallbackAttemptLocked("cgroup_addr_release", "release_attach", "socket_release_unavailable", releaseErr)
 					}
 					b.fallbackReason = "socket_release_unavailable"
-					b.setPathDiagnostics(selfBypassDecisionCgroupTGID, selfBypassProducerUserspace, selfBypassCleanupUserspace)
+					b.applySelfBypassPathLocked(selfBypassCgroupAddressPath)
 					b.mode.Store(uint32(SelfBypassCgroupSocketAddr))
 					return nil
 				}
@@ -627,6 +751,7 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 				}
 			}
 			attachErrors = append(attachErrors, socketAddrErr)
+			b.recordFallbackAttemptLocked("cgroup_addr", "cookie_retry", "sk_storage_cgroup_writer_unavailable", socketAddrErr)
 			if lenOpenCgroupProgramLinks(b.links) > 0 {
 				return E.Errors(attachErrors...)
 			}
@@ -640,29 +765,26 @@ func (b *SelfBypass) AttachCgroup(config SelfBypassCgroupConfig) error {
 	// mode, otherwise the interception backend cannot attach its own
 	// multi-program/link hook afterwards.
 	if releaseErr := b.attachCgroupRelease(cgroupPath, true); releaseErr == nil {
-		b.setPathDiagnostics(selfBypassDecisionUserspace, selfBypassProducerUserspace, selfBypassCleanupUserspace)
+		b.applySelfBypassPathLocked(selfBypassUserspaceReleasePath)
 		b.mode.Store(uint32(SelfBypassUserspaceRelease))
 		b.fallbackReason = "cgroup_socket_hooks_unavailable"
 		return nil
 	} else {
 		b.fallbackReason = "cgroup_hooks_unavailable"
+		b.recordFallbackAttemptLocked("userspace_release", "attach", b.fallbackReason, releaseErr)
 		attachErrors = append(attachErrors, releaseErr)
 	}
 	return E.Errors(attachErrors...)
 }
 
-func (b *SelfBypass) setPathDiagnostics(decision, producer, cleanup string) {
-	b.decisionBackend = decision
-	b.producerBackend = producer
-	b.visibilityBackend = selfBypassVisibilityCookieHash
-	b.cleanupBackend = cleanup
-	if producer == selfBypassProducerUserspace {
-		b.reclaimBackend = selfBypassReclaimProcFD
-	} else {
-		b.reclaimBackend = "none"
-	}
+func (b *SelfBypass) applySelfBypassPathLocked(path selfBypassPath) {
+	b.decisionBackend = path.decision
+	b.producerBackend = path.producer
+	b.visibilityBackend = path.visibility
+	b.cleanupBackend = path.cleanup
+	b.reclaimBackend = path.reclaim
 	b.attachmentBackend = b.currentAttachmentBackend()
-	b.setLifecycleNeeds(producer == selfBypassProducerUserspace, cleanup == selfBypassCleanupUserspace)
+	b.setLifecycleNeeds(path.register, path.unregister)
 }
 
 func (b *SelfBypass) setLifecycleNeeds(registration, unregister bool) {
@@ -723,6 +845,7 @@ func (b *SelfBypass) Diagnostics() SelfBypassDiagnostics {
 		ReclaimBackend:    b.reclaimBackend,
 		AttachmentBackend: b.attachmentBackend,
 		FallbackReason:    b.fallbackReason,
+		FallbackAttempts:  append([]SelfBypassFallbackAttempt(nil), b.fallbackAttempts...),
 		ReclaimAttempts:   b.reclaimAttempts.Load(),
 		ReclaimedSockets:  b.reclaimedSockets.Load(),
 		ReclaimFailures:   b.reclaimFailures.Load(),
@@ -823,13 +946,19 @@ func (b *SelfBypass) fallbackDirectCgroup() error {
 	b.attachmentBackend = "none"
 	b.setLifecycleNeeds(true, true)
 	b.fallbackReason = "direct_tgid_program_load_failed"
+	b.recordFallbackAttemptLocked("direct_tgid", "representative_object_load", b.fallbackReason, nil)
+	attempts := append([]SelfBypassFallbackAttempt(nil), b.fallbackAttempts...)
 	b.access.Unlock()
 	err := b.AttachCgroup(config)
-	if err == nil {
-		b.access.Lock()
-		b.fallbackReason = "direct_tgid_program_load_failed"
-		b.access.Unlock()
+	b.access.Lock()
+	b.fallbackAttempts = append(attempts, b.fallbackAttempts...)
+	if len(b.fallbackAttempts) > maxSelfBypassFallbackAttempts {
+		b.fallbackAttempts = b.fallbackAttempts[:maxSelfBypassFallbackAttempts]
 	}
+	if err == nil {
+		b.fallbackReason = "direct_tgid_program_load_failed"
+	}
+	b.access.Unlock()
 	return err
 }
 

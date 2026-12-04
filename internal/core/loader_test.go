@@ -371,6 +371,44 @@ func TestEmbeddedCgroupDirectTGIDObjectLayout(t *testing.T) {
 	if !hasHelper(direct) {
 		t.Fatal("direct-TGID cgroup object does not read the current TGID")
 	}
+	connect4 := func(spec *CiliumEBPF.CollectionSpec) *CiliumEBPF.ProgramSpec {
+		for _, program := range spec.Programs {
+			if program.SectionName == "cgroup/connect4_cookie" {
+				return program
+			}
+		}
+		return nil
+	}
+	referencesMap := func(program *CiliumEBPF.ProgramSpec, name string) bool {
+		if program == nil {
+			return false
+		}
+		for _, instruction := range program.Instructions {
+			if instruction.Reference() == name {
+				return true
+			}
+		}
+		return false
+	}
+	legacyConnect4 := connect4(legacy)
+	directConnect4 := connect4(direct)
+	if legacyConnect4 == nil || directConnect4 == nil {
+		t.Fatal("missing cgroup connect4 program")
+	}
+	if !referencesMap(legacyConnect4, "cgroup_socket_bypass") {
+		t.Fatal("cookie self-bypass cgroup program does not reference the socket map")
+	}
+	if referencesMap(directConnect4, "cgroup_socket_bypass") {
+		t.Fatal("direct-TGID cgroup program still references the socket cookie map")
+	}
+	for _, program := range direct.Programs {
+		if strings.HasPrefix(program.SectionName, "cgroup/sock_release") &&
+			referencesMap(program, "cgroup_socket_bypass") {
+			t.Fatalf("direct-TGID %s program still references the socket cookie map", program.SectionName)
+		}
+	}
+	t.Logf("cgroup connect4 instructions: cookie_hash=%d direct_tgid=%d",
+		len(legacyConnect4.Instructions), len(directConnect4.Instructions))
 }
 
 func TestEmbeddedTCObjectLayout(t *testing.T) {
@@ -382,7 +420,7 @@ func TestEmbeddedTCObjectLayout(t *testing.T) {
 		"tc_shared_force6":       {20, 1},
 		"tc_listener_sockets":    {4, 4},
 		"tc_assignment":          {44, 40},
-		"tc_assignment_claim":    {44, 16},
+		"tc_assignment_claim":    {44, 24},
 		"tc_return":              {44, 40},
 		"tc_return_frag":         {44, 40},
 		"tc_stats":               {4, 8},
@@ -596,6 +634,8 @@ func TestVerifierLogRetryMaskedError(t *testing.T) {
 	}{
 		{name: "rejected log buffer", err: fmt.Errorf("program p: %w", &CiliumEBPF.VerifierError{Cause: unix.EINVAL}), want: true},
 		{name: "verifier rejection", err: &CiliumEBPF.VerifierError{Cause: unix.EINVAL, Log: []string{"invalid func unknown#99"}}, want: false},
+		{name: "structured diagnostic", err: &CiliumEBPF.VerifierError{Cause: unix.EINVAL, Diagnostics: []string{"Verification failed: Register Type Safety"}}, want: false},
+		{name: "verifier stats", err: &CiliumEBPF.VerifierError{Cause: unix.EINVAL, Stats: "processed 1 insns"}, want: false},
 		{name: "complexity limit", err: &CiliumEBPF.VerifierError{Cause: unix.E2BIG}, want: false},
 		{name: "no verifier error", err: unix.EINVAL, want: false},
 	} {

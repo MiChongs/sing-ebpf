@@ -84,8 +84,11 @@
 #define SB_TC_STAT_SHARED_FRAGMENT_PASS 4U
 #define SB_TC_STAT_RETURN_UPDATE_FAILURE 5U
 #define SB_TC_STAT_RETURN_CONFLICT 6U
-#define SB_TC_STAT_RETURN_LOOKUP_FAILURE 7U
-#define SB_TC_STAT_COUNT 8U
+#define SB_TC_STAT_RETURN_FLOW_MISSING 7U
+#define SB_TC_STAT_RETURN_GENERATION_MISMATCH 8U
+#define SB_TC_STAT_RETURN_FRAGMENT_MISSING 9U
+#define SB_TC_STAT_RETURN_FRAGMENT_EXPIRED 10U
+#define SB_TC_STAT_COUNT 11U
 
 struct sb_tc_control {
     __u32 enabled;
@@ -147,19 +150,19 @@ struct sb_tc_assign_key {
 struct sb_tc_assign_value {
     __u64 socket_cookie;
     __u64 last_seen_ns;
+    __u64 generation;
     __u32 ifindex;
     __u8 source_mac[6];
     __u8 path;
     __u8 source_mac_valid;
-    __u32 generation;
     __u32 network_generation;
-    __u8 reserved[4];
 };
 
 struct sb_tc_assignment_claim {
     __u64 socket_cookie;
-    __u32 generation;
+    __u64 generation;
     __u32 state;
+    __u32 reserved;
 };
 
 
@@ -178,12 +181,12 @@ _Static_assert(__builtin_offsetof(struct sb_tc_assign_value, socket_cookie) == 0
     "sb_tc_assign_value socket_cookie ABI offset");
 _Static_assert(__builtin_offsetof(struct sb_tc_assign_value, last_seen_ns) == 8,
     "sb_tc_assign_value last_seen_ns ABI offset");
-_Static_assert(__builtin_offsetof(struct sb_tc_assign_value, generation) == 28,
+_Static_assert(__builtin_offsetof(struct sb_tc_assign_value, generation) == 16,
     "sb_tc_assign_value generation ABI offset");
-_Static_assert(__builtin_offsetof(struct sb_tc_assign_value, network_generation) == 32,
+_Static_assert(__builtin_offsetof(struct sb_tc_assign_value, network_generation) == 36,
     "sb_tc_assign_value network generation ABI offset");
-_Static_assert(sizeof(struct sb_tc_assignment_claim) == 16, "sb_tc_assignment_claim ABI size");
-_Static_assert(__builtin_offsetof(struct sb_tc_assignment_claim, state) == 12,
+_Static_assert(sizeof(struct sb_tc_assignment_claim) == 24, "sb_tc_assignment_claim ABI size");
+_Static_assert(__builtin_offsetof(struct sb_tc_assignment_claim, state) == 16,
     "sb_tc_assignment_claim state ABI offset");
 
 struct ethernet_header {
@@ -297,9 +300,13 @@ static long (*map_update)(void *map, const void *key, const void *value, __u64 f
 static long (*map_delete)(void *map, const void *key) = (void *)BPF_FUNC_map_delete_elem;
 static __u64 (*ktime_get_ns)(void) = (void *)BPF_FUNC_ktime_get_ns;
 
-static __u32 next_assignment_generation(const struct sb_tc_assign_value *existing) {
-    if (existing == 0 || existing->generation == 0U || existing->generation == 0xffffffffU) return 1U;
-    return existing->generation + 1U;
+static __u64 next_assignment_generation(const struct sb_tc_assign_value *existing, __u64 now) {
+    __u64 generation = now == 0U ? 1U : now;
+    if (existing != 0 && generation == existing->generation) {
+        generation++;
+        if (generation == 0U) generation = 1U;
+    }
+    return generation;
 }
 static __u32 (*get_socket_uid)(void *ctx) = (void *)BPF_FUNC_get_socket_uid;
 static __u64 (*get_socket_cookie)(void *ctx) = (void *)BPF_FUNC_get_socket_cookie;
