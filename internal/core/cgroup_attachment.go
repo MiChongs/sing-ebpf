@@ -214,11 +214,10 @@ func shareCgroupLock(cgroupFile *os.File) error {
 // do the redirect routes a backend depends on, so backends sharing a cgroup are
 // expected to share one.
 func acquireCgroupSlot(cgroupFile *os.File) (*InstanceSlot, error) {
-	var status unix.Stat_t
-	if err := unix.Fstat(int(cgroupFile.Fd()), &status); err != nil {
-		return nil, eBPFOperationError("inspect cgroup", err)
+	base, err := cgroupSlotBase(cgroupFile)
+	if err != nil {
+		return nil, err
 	}
-	base := "@sing-ebpf-cgroup-" + strconv.FormatUint(uint64(status.Dev), 16) + "-" + strconv.FormatUint(status.Ino, 16)
 	slot, err := AcquireInstanceSlot(func(slot int) string { return InstanceSlotName(base, slot) })
 	if errors.Is(err, ErrInstanceSlotsExhausted) {
 		return nil, E.New("cgroup is already managed by ", MaxInstanceSlots, " sing-ebpf interception backends")
@@ -227,6 +226,15 @@ func acquireCgroupSlot(cgroupFile *os.File) (*InstanceSlot, error) {
 		return nil, E.Cause(err, "lock cgroup slot")
 	}
 	return slot, nil
+}
+
+// cgroupSlotBase is the instance slot name of slot 0 on the cgroup.
+func cgroupSlotBase(cgroupFile *os.File) (string, error) {
+	var status unix.Stat_t
+	if err := unix.Fstat(int(cgroupFile.Fd()), &status); err != nil {
+		return "", eBPFOperationError("inspect cgroup", err)
+	}
+	return "@sing-ebpf-cgroup-" + strconv.FormatUint(uint64(status.Dev), 16) + "-" + strconv.FormatUint(status.Ino, 16), nil
 }
 
 // Reclaim scopes for detachOwnedCgroupPrograms besides a slot number.
