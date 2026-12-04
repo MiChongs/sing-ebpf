@@ -631,6 +631,13 @@ func NewLocalRouteSet(prefixes []netip.Prefix) (*LocalRouteSet, error) {
 func DetectProcessCgroup2Path() (string, error) { return core.DetectProcessCgroup2Path() }
 func DetectCgroup2Root() (string, error)        { return core.DetectCgroup2Root() }
 
+// ReclaimCgroup detaches the interception programs that backends which are no
+// longer alive left attached to the cgroup, after a panic, SIGKILL or the OOM
+// killer, and gives an Android netd hook one of them took over back to netd.
+// Live backends and their programs are never touched. An empty path selects
+// the cgroup v2 root.
+func ReclaimCgroup(cgroupPath string) error { return core.ReclaimCgroup(cgroupPath) }
+
 func ClassifyTCLinkFraming(encapsulation string, hardwareType int) TCLinkFraming {
 	return core.ClassifyTCLinkFraming(encapsulation, hardwareType)
 }
