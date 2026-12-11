@@ -16,24 +16,70 @@ import (
 // MapOccupancy describes one sing-ebpf map observed by an explicit diagnostic
 // request. It is intentionally not collected by any runtime worker.
 type MapOccupancy struct {
-	ID                CiliumEBPF.MapID `json:"id"`
-	Name              string           `json:"name"`
-	Category          MapCategory      `json:"category"`
-	Type              string           `json:"type"`
-	MaxEntries        uint32           `json:"max_entries"`
-	KeySize           uint32           `json:"key_size"`
-	ValueSize         uint32           `json:"value_size"`
-	Flags             uint32           `json:"flags"`
-	Entries           uint32           `json:"entries,omitempty"`
-	Pressure          string           `json:"pressure"`
-	OccupancyMode     string           `json:"occupancy_mode"`
-	OccupancyReason   string           `json:"occupancy_reason,omitempty"`
-	AllocationMode    string           `json:"allocation_mode"`
-	EvictionMode      string           `json:"eviction_mode"`
-	AdmissionCritical bool             `json:"admission_critical"`
-	EntryBreakdown    []MapEntryCount  `json:"entry_breakdown,omitempty"`
-	Supported         bool             `json:"supported"`
-	Error             string           `json:"error,omitempty"`
+	Metadata            MapSemantics     `json:"metadata"`
+	ID                  CiliumEBPF.MapID `json:"id"`
+	Name                string           `json:"name"`
+	Category            MapCategory      `json:"category"`
+	Type                string           `json:"type"`
+	MaxEntries          uint32           `json:"max_entries"`
+	KeySize             uint32           `json:"key_size"`
+	ValueSize           uint32           `json:"value_size"`
+	Flags               uint32           `json:"flags"`
+	Entries             uint32           `json:"entries,omitempty"`
+	Pressure            string           `json:"pressure"`
+	OccupancyMode       string           `json:"occupancy_mode"`
+	OccupancyReason     string           `json:"occupancy_reason,omitempty"`
+	ObservationFallback string           `json:"observation_fallback,omitempty"`
+	AllocationMode      string           `json:"allocation_mode"`
+	EvictionMode        string           `json:"eviction_mode"`
+	AdmissionCritical   bool             `json:"admission_critical"`
+	EntryBreakdown      []MapEntryCount  `json:"entry_breakdown,omitempty"`
+	Supported           bool             `json:"supported"`
+	Error               string           `json:"error,omitempty"`
+}
+
+// MapSemantics is supplied by the owning loader and map ABI. Consumers must
+// not infer lifecycle, observability or health thresholds from a map name.
+type MapSemantics struct {
+	Purpose         string `json:"purpose"`
+	Lifecycle       string `json:"lifecycle"`
+	Observable      bool   `json:"observable"`
+	Observation     string `json:"observation"`
+	WarningPercent  uint32 `json:"warning_percent,omitempty"`
+	CriticalPercent uint32 `json:"critical_percent,omitempty"`
+}
+
+const (
+	mapWarningPercent  uint32 = 85
+	mapCriticalPercent uint32 = 95
+)
+
+func (m mapMetadata) semantics(info *CiliumEBPF.MapInfo) MapSemantics {
+	m = m.normalized()
+	result := MapSemantics{Purpose: string(m.category), Lifecycle: "owner", Observable: occupancySupported(info.Type), Observation: "non_observable"}
+	if result.Observable {
+		result.Observation = "bounded_scan"
+	}
+	switch {
+	case m.category == MapCategoryConfiguredPolicy:
+		result.Lifecycle = "configuration"
+	case m.valueKind == mapValueSocketMetadata:
+		result.Purpose, result.Lifecycle = "socket_metadata", "socket"
+	case info.Type == CiliumEBPF.SkStorage:
+		result.Purpose, result.Lifecycle = "socket_storage", "socket"
+	case info.Type == CiliumEBPF.RingBuf:
+		result.Purpose, result.Lifecycle = "event_buffer", "kernel"
+	case info.Type == CiliumEBPF.Array || info.Type == CiliumEBPF.PerCPUArray:
+		result.Purpose = "control_or_counters"
+	case m.evictionMode == mapEvictionLRUSafeCache:
+		result.Purpose, result.Lifecycle = "cache", "eviction"
+	case m.category == MapCategoryRuntime:
+		result.Purpose, result.Lifecycle = "runtime_state", "flow"
+	}
+	if m.category == MapCategoryRuntime && result.Observable && m.evictionMode != mapEvictionLRUSafeCache {
+		result.WarningPercent, result.CriticalPercent = mapWarningPercent, mapCriticalPercent
+	}
+	return result
 }
 
 // MapEntryCount is an exclusive semantic group observed while a deep
@@ -68,6 +114,16 @@ type mapMetadata struct {
 	evictionMode      string
 	admissionCritical bool
 	valueKind         mapValueKind
+}
+
+// selfBypassMapMetadata is shared by every owner that exposes the common
+// socket-metadata map. Publishing one semantic value prevents diagnostics
+// from reporting a false metadata conflict when the map is referenced by
+// SelfBypass, ProcessTracker, cgroup, and TC runtimes at the same time.
+var selfBypassMapMetadata = mapMetadata{
+	category:          MapCategoryRuntime,
+	admissionCritical: true,
+	valueKind:         mapValueSocketMetadata,
 }
 
 func (m mapMetadata) normalized() mapMetadata {
@@ -108,6 +164,12 @@ func InspectMapOccupancy() MapOccupancyReport {
 	defer cancel()
 	budget := newMapInspectionBudget(ctx)
 	report := MapOccupancyReport{Status: "pass", Maps: make([]MapOccupancy, 0)}
+	type observedMap struct {
+		id   CiliumEBPF.MapID
+		info *CiliumEBPF.MapInfo
+	}
+	var observed []observedMap
+	var countIDs []CiliumEBPF.MapID
 	var id CiliumEBPF.MapID
 	for {
 		if err := ctx.Err(); err != nil {
@@ -134,7 +196,25 @@ func InspectMapOccupancy() MapOccupancyReport {
 			_ = m.Close()
 			continue
 		}
-		report.Maps = append(report.Maps, inspectMapOccupancyBudget(m, id, info, mapMetadata{}, budget))
+		_ = m.Close()
+		observed = append(observed, observedMap{id: id, info: info})
+		if kernelCountSupported(info.Type) {
+			countIDs = append(countIDs, id)
+		}
+	}
+	if report.Error == "" {
+		var err error
+		budget.kernelCounts, err = readKernelMapCounts(ctx, countIDs)
+		if err != nil {
+			budget.counterFallback = "kernel_count_unavailable"
+		}
+	}
+	for _, item := range observed {
+		m, err := CiliumEBPF.NewMapFromID(item.id)
+		if err != nil {
+			continue
+		}
+		report.Maps = append(report.Maps, inspectMapOccupancyBudget(m, item.id, item.info, mapMetadata{}, budget))
 		_ = m.Close()
 	}
 	sort.Slice(report.Maps, func(i, j int) bool { return report.Maps[i].Name < report.Maps[j].Name })
@@ -153,6 +233,7 @@ func inspectMapOccupancy(m *CiliumEBPF.Map, id CiliumEBPF.MapID, info *CiliumEBP
 func inspectMapOccupancyBudget(m *CiliumEBPF.Map, id CiliumEBPF.MapID, info *CiliumEBPF.MapInfo, metadata mapMetadata, budget *mapInspectionBudget) MapOccupancy {
 	metadata = metadata.normalized()
 	item := MapOccupancy{ID: id, Name: info.Name, Category: metadata.category, Type: info.Type.String(),
+		Metadata:   metadata.semantics(info),
 		MaxEntries: info.MaxEntries, KeySize: info.KeySize, ValueSize: info.ValueSize, Flags: info.Flags,
 		OccupancyMode: "not_applicable", AllocationMode: mapAllocationMode(info),
 		EvictionMode: metadata.evictionMode, AdmissionCritical: metadata.admissionCritical}
@@ -163,6 +244,19 @@ func inspectMapOccupancyBudget(m *CiliumEBPF.Map, id CiliumEBPF.MapID, info *Cil
 	}
 	item.OccupancyMode = "exact_scan"
 	item.Supported = true
+	if count, ok := budget.kernelCounts[id]; ok && metadata.valueKind != mapValueSocketMetadata {
+		item.Entries = min(count, info.MaxEntries)
+		item.OccupancyMode = "kernel_count"
+		item.Metadata.Observation = "kernel_count"
+		item.Pressure = mapPressure(metadata, item.Entries, item.MaxEntries, false)
+		return item
+	}
+	if kernelCountSupported(info.Type) && metadata.valueKind != mapValueSocketMetadata {
+		item.ObservationFallback = budget.counterFallback
+		if kernelCountSupported(info.Type) && budget.counterFallback == "" && id != 0 {
+			item.ObservationFallback = "kernel_count_missing"
+		}
+	}
 	var err error
 	item.Entries, item.EntryBreakdown, err = inspectMapEntriesBudget(m, info.KeySize, info.MaxEntries, metadata.valueKind, budget)
 	if err != nil {
@@ -205,11 +299,10 @@ func mapPressure(metadata mapMetadata, entries, maxEntries uint32, failed bool) 
 	if maxEntries == 0 {
 		return "unknown"
 	}
-	ratio := float64(entries) / float64(maxEntries)
 	switch {
-	case ratio >= 0.95:
+	case uint64(entries)*100 >= uint64(maxEntries)*uint64(mapCriticalPercent):
 		return "degraded"
-	case ratio >= 0.85:
+	case uint64(entries)*100 >= uint64(maxEntries)*uint64(mapWarningPercent):
 		return "warning"
 	default:
 		return "healthy"
@@ -229,8 +322,10 @@ const (
 // One budget is shared by the entire request, including restarts after a
 // failed batch probe. No worker or packet path performs these scans.
 type mapInspectionBudget struct {
-	ctx       context.Context
-	remaining uint32
+	ctx             context.Context
+	remaining       uint32
+	kernelCounts    map[CiliumEBPF.MapID]uint32
+	counterFallback string
 }
 
 func newMapInspectionBudget(ctx context.Context) *mapInspectionBudget {

@@ -15,13 +15,14 @@ import (
 )
 
 type testUDPRecoveryBackend struct {
-	sweeps   chan struct{}
-	deletes  chan core.UDPReleaseEvent
-	drops    atomic.Uint64
-	closed   atomic.Bool
-	access   sync.Mutex
-	results  []core.UDPRecoverySweepResult
-	sweepErr error
+	sweeps    chan struct{}
+	deletes   chan core.UDPReleaseEvent
+	drops     atomic.Uint64
+	closed    atomic.Bool
+	access    sync.Mutex
+	results   []core.UDPRecoverySweepResult
+	sweepErr  error
+	dropError atomic.Bool
 }
 
 func (b *testUDPRecoveryBackend) SweepUDPRecovery(time.Duration, uint32) (core.UDPRecoverySweepResult, error) {
@@ -45,13 +46,43 @@ func (b *testUDPRecoveryBackend) DeleteUDPRecovery(listener netip.AddrPort, cook
 }
 
 func (b *testUDPRecoveryBackend) UDPReleaseNotificationDrops() (uint64, error) {
+	if b.dropError.Load() {
+		return 0, errors.New("drop counter unavailable")
+	}
 	return b.drops.Load(), nil
 }
 
 func (b *testUDPRecoveryBackend) IsClosed() bool { return b.closed.Load() }
 
 func newTestUDPRecoveryBackend() *testUDPRecoveryBackend {
-	return &testUDPRecoveryBackend{make(chan struct{}, 16), make(chan core.UDPReleaseEvent, 16), atomic.Uint64{}, atomic.Bool{}, sync.Mutex{}, nil, nil}
+	return &testUDPRecoveryBackend{sweeps: make(chan struct{}, 16), deletes: make(chan core.UDPReleaseEvent, 16)}
+}
+
+func TestUDPRecoveryDropCounterValidity(t *testing.T) {
+	backend := newTestUDPRecoveryBackend()
+	scheduler := NewUDPRecoveryScheduler(backend, testUDPRecoverySchedule(), UDPRecoveryHooks{})
+	if scheduler.Diagnostics().KernelEventDropsKnown {
+		t.Fatal("unsampled counter reported as a measured zero")
+	}
+	scheduler.Start(context.Background(), true)
+	defer scheduler.Stop()
+	await := func(known bool) {
+		t.Helper()
+		deadline := time.NewTimer(time.Second)
+		defer deadline.Stop()
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		for scheduler.Diagnostics().KernelEventDropsKnown != known {
+			select {
+			case <-tick.C:
+			case <-deadline.C:
+				t.Fatalf("kernel drop validity did not become %v", known)
+			}
+		}
+	}
+	await(true)
+	backend.dropError.Store(true)
+	await(false)
 }
 
 func testUDPRecoverySchedule() UDPRecoverySchedule {
@@ -120,6 +151,9 @@ func TestUDPRecoverySchedulerCoalescesOverflowIntoSweep(t *testing.T) {
 		t.Fatal("overflowed event unexpectedly queued")
 	}
 	waitUDPRecoverySignal(t, overflow)
+	if diagnostics := scheduler.Diagnostics(); diagnostics.UserspaceQueueOverflows != 1 || diagnostics.KernelEventDrops != 0 {
+		t.Fatalf("userspace loss was misclassified: %+v", diagnostics)
+	}
 }
 
 func TestUDPRecoverySchedulerContinuesPartialSweep(t *testing.T) {
@@ -143,6 +177,27 @@ func TestUDPRecoverySchedulerDetectsKernelLoss(t *testing.T) {
 	scheduler.Start(ctx, true)
 	defer scheduler.Stop()
 	backend.drops.Store(1)
+	waitUDPRecoverySignal(t, backend.sweeps)
+	if diagnostics := scheduler.Diagnostics(); diagnostics.KernelEventDrops != 1 || diagnostics.UserspaceQueueOverflows != 0 {
+		t.Fatalf("kernel loss was misclassified: %+v", diagnostics)
+	}
+}
+
+func TestUDPRecoverySchedulerBoundsDeadlineBacklog(t *testing.T) {
+	backend := newTestUDPRecoveryBackend()
+	config := testUDPRecoverySchedule()
+	config.MaxIdle = time.Hour
+	s := NewUDPRecoveryScheduler(backend, config, UDPRecoveryHooks{})
+	s.Start(t.Context(), true)
+	defer s.Stop()
+	deadline := time.Now().Add(time.Second)
+	for s.Diagnostics().DeadlineOverflows == 0 && time.Now().Before(deadline) {
+		s.Enqueue(core.UDPReleaseEvent{SocketCookie: 1})
+		time.Sleep(time.Millisecond)
+	}
+	if s.Diagnostics().DeadlineOverflows == 0 {
+		t.Fatal("deadline backlog was not bounded")
+	}
 	waitUDPRecoverySignal(t, backend.sweeps)
 }
 
@@ -249,5 +304,182 @@ func TestUDPRecoverySchedulerConcurrentStopJoinsWorker(t *testing.T) {
 	neverStarted.Stop()
 	if neverStarted.Start(t.Context(), false) {
 		t.Fatal("scheduler started after being stopped")
+	}
+}
+
+type testUDPReclaimBackend struct {
+	*testUDPRecoveryBackend
+	reclaims chan uint32
+	access   sync.Mutex
+	results  []core.UDPSocketReclaimResult
+}
+
+func (b *testUDPReclaimBackend) ReclaimReleasedUDPSockets(budget uint32) (core.UDPSocketReclaimResult, error) {
+	select {
+	case b.reclaims <- budget:
+	default:
+	}
+	b.access.Lock()
+	defer b.access.Unlock()
+	if len(b.results) == 0 {
+		return core.UDPSocketReclaimResult{Complete: true}, nil
+	}
+	result := b.results[0]
+	b.results = b.results[1:]
+	return result, nil
+}
+
+func TestUDPRecoverySchedulerFallbackReclaimsReleasedSockets(t *testing.T) {
+	backend := &testUDPReclaimBackend{
+		testUDPRecoveryBackend: newTestUDPRecoveryBackend(),
+		reclaims:               make(chan uint32, 16),
+		results: []core.UDPSocketReclaimResult{
+			{Scanned: 4, Duplicates: 1, Reclaimed: 3},
+			{Scanned: 3, Duplicates: 2, Reclaimed: 2, Complete: true},
+			{Complete: true, Skipped: core.UDPSocketReclaimForeignNamespace},
+			{Complete: true, Skipped: core.UDPSocketReclaimNotRequired},
+		},
+	}
+	config := testUDPRecoverySchedule()
+	scheduler := NewUDPRecoveryScheduler(backend, config, UDPRecoveryHooks{})
+	scheduler.Start(t.Context(), false)
+	defer scheduler.Stop()
+	for range 4 {
+		select {
+		case budget := <-backend.reclaims:
+			if budget != config.SweepBudget {
+				t.Fatalf("reclaim budget = %d, want %d", budget, config.SweepBudget)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for released socket reclaim")
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		diagnostics := scheduler.Diagnostics()
+		if diagnostics.ReleasedSocketScans == 2 && diagnostics.ReleasedSocketsReclaimed == 5 &&
+			diagnostics.ReleasedSocketEntriesScanned == 7 && diagnostics.ReleasedSocketDuplicates == 3 &&
+			diagnostics.ReleasedSocketScanSkips == 1 &&
+			diagnostics.ReleasedSocketSkipReason == core.UDPSocketReclaimForeignNamespace &&
+			diagnostics.ReleasedSocketScanFailures == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("released socket diagnostics = %+v", diagnostics)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestUDPRecoverySchedulerFallbackReclaimPressure(t *testing.T) {
+	high := core.UDPSocketReclaimResult{Complete: true, Usage: core.MapUsage{Entries: 80, Capacity: 100}}
+	low := core.UDPSocketReclaimResult{Complete: true, Usage: core.MapUsage{Entries: 10, Capacity: 100}}
+	partial := core.UDPSocketReclaimResult{}
+	backend := &testUDPReclaimBackend{
+		testUDPRecoveryBackend: newTestUDPRecoveryBackend(),
+		reclaims:               make(chan uint32, 16),
+		results:                []core.UDPSocketReclaimResult{high, partial, high, low, low, low},
+	}
+	config := testUDPRecoverySchedule()
+	config.FallbackInterval = 300 * time.Millisecond
+	config.WatchdogInterval = config.FallbackInterval
+	config.PressureInterval = time.Millisecond
+	scheduler := NewUDPRecoveryScheduler(backend, config, UDPRecoveryHooks{})
+	scheduler.Start(t.Context(), false)
+	defer scheduler.Stop()
+	waitReclaim := func(timeout time.Duration) {
+		t.Helper()
+		select {
+		case <-backend.reclaims:
+		case <-time.After(timeout):
+			t.Fatal("timed out waiting for released socket reclaim")
+		}
+	}
+	waitReclaim(time.Second)
+	started := time.Now()
+	for range 5 {
+		waitReclaim(time.Second)
+	}
+	if elapsed := time.Since(started); elapsed >= config.FallbackInterval {
+		t.Fatalf("pressure passes took %v, not faster than the %v fallback interval", elapsed, config.FallbackInterval)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		diagnostics := scheduler.Diagnostics()
+		if !diagnostics.ReleasedSocketPressure && diagnostics.ReleasedSocketPressures == 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pressure diagnostics = %+v", diagnostics)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestUDPRecoverySchedulerReclaimRateEntersPressure(t *testing.T) {
+	churn := core.UDPSocketReclaimResult{Complete: true, Reclaimed: 200, Usage: core.MapUsage{Entries: 5, Capacity: 100}}
+	backend := &testUDPReclaimBackend{
+		testUDPRecoveryBackend: newTestUDPRecoveryBackend(),
+		reclaims:               make(chan uint32, 16),
+		results:                []core.UDPSocketReclaimResult{churn},
+	}
+	config := testUDPRecoverySchedule()
+	config.FallbackInterval = 50 * time.Millisecond
+	config.WatchdogInterval = config.FallbackInterval
+	scheduler := NewUDPRecoveryScheduler(backend, config, UDPRecoveryHooks{})
+	scheduler.Start(t.Context(), false)
+	defer scheduler.Stop()
+	deadline := time.Now().Add(time.Second)
+	for {
+		diagnostics := scheduler.Diagnostics()
+		if diagnostics.ReleasedSocketPressure && diagnostics.ReleasedSocketPressures == 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pressure diagnostics = %+v", diagnostics)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestUDPRecoverySchedulerSkippedReclaimLeavesPressure(t *testing.T) {
+	backend := &testUDPReclaimBackend{
+		testUDPRecoveryBackend: newTestUDPRecoveryBackend(),
+		reclaims:               make(chan uint32, 16),
+		results: []core.UDPSocketReclaimResult{
+			{Complete: true, Usage: core.MapUsage{Entries: 90, Capacity: 100}},
+			{Complete: true, Skipped: core.UDPSocketReclaimForeignNamespace},
+		},
+	}
+	config := testUDPRecoverySchedule()
+	config.PressureInterval = time.Millisecond
+	scheduler := NewUDPRecoveryScheduler(backend, config, UDPRecoveryHooks{})
+	scheduler.Start(t.Context(), false)
+	defer scheduler.Stop()
+	deadline := time.Now().Add(time.Second)
+	for {
+		diagnostics := scheduler.Diagnostics()
+		if diagnostics.ReleasedSocketPressures == 1 && diagnostics.ReleasedSocketScanSkips == 1 && !diagnostics.ReleasedSocketPressure {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pressure diagnostics = %+v", diagnostics)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestUDPRecoverySchedulerEventDrivenDoesNotReclaim(t *testing.T) {
+	backend := &testUDPReclaimBackend{testUDPRecoveryBackend: newTestUDPRecoveryBackend(), reclaims: make(chan uint32, 16)}
+	scheduler := NewUDPRecoveryScheduler(backend, testUDPRecoverySchedule(), UDPRecoveryHooks{})
+	scheduler.Start(t.Context(), true)
+	defer scheduler.Stop()
+	scheduler.RequestSweep()
+	waitUDPRecoverySignal(t, backend.sweeps)
+	waitUDPRecoverySignal(t, backend.sweeps)
+	select {
+	case <-backend.reclaims:
+		t.Fatal("event-driven recovery reclaimed released sockets")
+	default:
 	}
 }

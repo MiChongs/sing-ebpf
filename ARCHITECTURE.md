@@ -3,6 +3,11 @@
 This document records the dependency boundary, resource ownership, ABI rules,
 and release gate for the standalone `sing-ebpf` module.
 
+Mechanism details are in [Data paths](docs/data-paths.md), deployment requirements
+in [Platform requirements](docs/platforms.md), and measurement semantics in
+[Diagnostics](docs/diagnostics.md). Application-specific adapter guidance belongs
+in [Consumer integration](docs/integrations/sing-box.md), not the generic API.
+
 ## Dependency direction
 
 The module may depend directly on upstream releases of:
@@ -25,8 +30,8 @@ interpreting their own configuration and route rules.
 | Path | Root package owns | `runtime` owns | Consumer owns |
 | --- | --- | --- | --- |
 | local cgroup | object selection, token/original maps, redirect routes, cgroup links, release cleanup | UDP recovery deadlines, loss recovery and bounded scan scheduling | listeners, accepted TCP metadata, UDP NAT/session state, release-event reader, UID/package policy |
-| local socket assignment | programs/maps, scoped policy, assignment/return state, cookie self-bypass | default-interface attachment, private-netns delivery veth and routing, reconciliation | namespace lifetime, listeners/sessions, process metadata, interface events, diagnostics |
-| shared socket assignment | programs/maps, assignments, return routes, source policy | downstream attachment, isolated delivery veth, private policy routing, reconciliation | namespace lifetime, listeners, shared-source metadata, TCP/UDP handling |
+| local socket assignment | programs/maps, scoped policy, assignment/return state, storage/cookie self-bypass | default-interface attachment, private-netns netkit/veth delivery and routing, reconciliation | namespace lifetime, listeners/sessions, process metadata, interface events, diagnostics |
+| shared socket assignment | programs/maps, assignments, return routes, source policy | downstream attachment, isolated netkit/veth delivery, private policy routing, reconciliation | namespace lifetime, listeners, shared-source metadata, TCP/UDP handling |
 | shared packet rewrite | rewrite programs/maps, flow lookup/update and counters | downstream attachment, `route_localnet`, health and rollback | token listeners, userspace flow lifecycle, policy translation, warning presentation |
 
 The consumer may combine one local and one shared choice per runtime, and may
@@ -63,7 +68,7 @@ Each directory under `runtime/` remains part of a complete resource owner:
 - their unit and network-namespace tests
 
 This unit owns the TC/TCX links or filters, interface locks, clsact fallback,
-delivery veth, policy rules/routes, modified sysctls, retired resources,
+delivery netkit/veth pair, policy rules/routes, modified sysctls, retired resources,
 rollback, and the `TCBackend`. Raw links, filters, qdiscs, routes, sysctl
 records, BPF maps, programs, and file descriptors remain under
 `internal/core`. The separate `runtime` package can borrow backend handles only
@@ -72,14 +77,18 @@ through the module's internal bridge; consumers cannot access or close them.
 For isolated delivery, `TCNamespace` is a separate caller-owned lifetime:
 create it before TCP/UDP listeners, pass it to the runtime, then close it after
 the runtime and all listener/reply sockets. It owns an anonymous namespace FD,
-not a named mount or holder process. The runtime owns a cross-namespace veth;
+not a named mount or holder process. The runtime owns a cross-namespace netkit/veth pair;
 its routes/rules and delivery sysctls are confined to that namespace. Host
 interface attachment and outbound dialing remain outside it.
 
 `native/tc_isolation.h` preserves IP/port tuples and records a separate return
 route. `internal/core/tc_return.go` owns opaque generation handles and consumer
-references. TCP accept may consume assignment metadata without removing its
-return route. UDP sessions retain primary and reply-alias handles. The bounded
+references. TCP accept uses atomic `LOOKUP_AND_DELETE` for assignment metadata
+without removing its return route or touching the UDP listener mirror. If the
+map command is unavailable, it reads without deleting and leaves bounded
+maintenance to reclaim the entry. `tcp_assignment_consume` reports the actual
+command selection after the first consume attempt. UDP sessions retain primary
+and reply-alias handles. The bounded
 HASH rejects admission when full, and the shared maintenance entry point skips
 live references while reclaiming idle orphan/closed routes. Releasing the last
 reference does not immediately remove the record: FIN/ACK and in-flight replies
@@ -101,7 +110,7 @@ The generic TC attachment primitives and TCX capability cache are shared by
 these two runtimes inside the standalone module. Do not duplicate them or move
 only `tc_netlink.go` as a public helper package.
 
-## Stable consumer surface
+## Consumer surface
 
 A consumer adapter should consume only:
 
@@ -127,6 +136,23 @@ On-demand map occupancy is also library-owned. `MapCategory` distinguishes live
 runtime state from capacity derived from compiled policy; `occupancy_mode`,
 `eviction_mode`, and `admission_critical` describe how a consumer should read
 the result. Consumers must not recreate this metadata from kernel map names.
+
+`MapOccupancy.Metadata` describes purpose, lifecycle, observation method and
+pressure thresholds. `non_observable` means occupancy cannot be safely
+enumerated for that map type; it is not a health failure. Thresholds apply to
+observable runtime state outside managed eviction caches. `admission_critical`
+separately identifies whether exhaustion can reject new work. Fixed configuration
+and kernel-owned socket storage are neutral. Kernel map names are labels and
+must fit the 15-byte kernel limit; they are not diagnostic classification keys.
+
+`SocketRegistry` and the public socket lifecycle helpers provide the generic
+socket lifecycle boundary. Register a bound packet socket or listener after
+successful creation; use the dialer's control callback for outbound sockets
+that must be visible before connect. The consumer retains failed-dial rollback,
+lazy/TFO and parallel-dial semantics. `BindSocketConn` and
+`BindSocketPacketConn` capture cleanup while the FD is live and unregister
+before close. They preserve sing's I/O unwrapping and half-close support.
+Borrowed wrappers never close the shared registry.
 
 `runtime.TCRuntime.TCDiagnostics` is the boundary for effective TC runtime
 state: attachment mechanism, listener lookup mode, delivery/routing values,
@@ -216,6 +242,37 @@ not call back into the runtime, and transfers a successful backend to it.
   kernel capability from the release string alone.
 - Preserve verifier logs and typed capability results at the public boundary.
 
+## Backend selection
+
+`ProbeKernel` is advisory. A helper probe cannot prove that a representative
+object passes the verifier, an attachment succeeds or a listener accepts
+SOCKMAP registration. Resource owners report `BackendSelections` from the
+operations they actually perform:
+
+| Field | Meaning |
+| --- | --- |
+| `requested` | Preferred mechanism before runtime fallback |
+| `probed` | Preliminary evidence: `pass`, `fail` or `unknown` |
+| `verified` | A real load, attach, registration or operation succeeded |
+| `selected` | Effective mechanism; empty until verified |
+| `stage` | Verification stage, such as `object_load`, `attach`, `registration` or `operation` |
+| `fallback_reason` | Reason for an attempted runtime fallback |
+| `fallback_attempts` | Bounded history of candidates actually attempted |
+
+Preflight exclusions do not add fallback attempts. Batch commands remain
+unverified until an operation observes support; a failed batch command retains
+the per-key compatibility path. Listener registration is verified for every
+enabled address family. An optional SK_LOOKUP program loaded without attachment
+is not an active delivery backend. TCX/clsact and raw-IP/Ethernet evidence is
+reported per installed attachment. Isolated delivery attempts an L2 netkit pair
+on kernels that accept it (Linux 6.7+ with `CONFIG_NETKIT`) and falls back to
+veth after a complete candidate setup failure. The selected link and fallback
+reason are part of the runtime selection snapshot.
+
+Snapshots copy fallback history before leaving the owner lock. TC listener
+selection and rebuild status share one snapshot. Selection diagnostics never
+reprobe capabilities, enumerate maps or add work to packet processing.
+
 ## Release acceptance gate
 
 Before publishing or updating a consumer, require all of the following:
@@ -242,8 +299,21 @@ recovery and partial-scan continuation. The consumer owns the release-event
 reader and its application callbacks, then enqueues value-only events. Kernel
 ring-buffer loss and userspace queue overflow remain separate signals. Healthy
 event-driven operation checks the loss counter without scanning maps; a failed
-reader selects periodic bounded recovery. `Stop` cancels and joins the worker
-before the backend closes. A stopped scheduler cannot restart.
+reader selects periodic bounded recovery. Without a socket-release hook, each
+periodic pass also reclaims UDP state of sockets absent from a socket-diagnostics
+dump when the backend implements `ReclaimReleasedUDPSockets`; the backend
+reports passes that cannot verify liveness as skipped. Map occupancy projected
+from those passes and their reclaim rate shortens the interval to
+`PressureInterval` under pressure. `Stop` cancels and joins
+the worker before the backend closes. A stopped scheduler cannot restart.
+
+Both the event channel and pending release-deadline heap are bounded by
+`QueueSize`. A full buffer requests bounded recovery with a follow-up after the
+idle grace; it never grows an unbounded heap. `Diagnostics` separates kernel
+event drops, userspace queue overflows, deadline overflows, reader failures and
+scan outcomes. `KernelEventDropsKnown` is false before a successful watchdog
+sample and after a failed read. A cached count without that flag is not a
+current measurement.
 
 Shared rewrite and TC assignment/return jobs use one bounded scheduling model,
 with independent cursors, deadlines and pressure state. Activity coalesces;
@@ -252,6 +322,12 @@ observes kernel-only allocations. Complete scans are required to clear pressure.
 Each map receives at most the per-pass budget, including batch lookups.
 Batch fallback resets traversal accounting; purge and orphan scans use separate
 cursors.
+
+Recovery continuation and failure backoff use the same `MaintenanceJob` as
+TC/shared maintenance. Reply socket expiry uses `DeadlinePool`. These share
+scheduling primitives, not a single lock or owner: each job retains its own
+cursor and cancellation. Pressure is entered at the configured high watermark
+and cleared only after complete stable scans below the exit watermark.
 
 Return-map enumeration does not hold the reference mutex. Deletion locks one
 candidate and rechecks references, generation and activity. This is a userspace

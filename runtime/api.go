@@ -1,7 +1,5 @@
 //go:build with_ebpf && (linux || android)
 
-// Package runtime owns the Linux network resources that attach eBPF backends
-// to interfaces and deliver selected traffic to userspace.
 package runtime
 
 import (
@@ -41,15 +39,54 @@ func AvailableLocalTCInterface(enabled bool, interfaceName string) (string, erro
 type TCRuntime interface {
 	Backend() *core.TCBackend
 	TCDiagnostics() core.TCDiagnostics
+	RuntimeResources() core.RuntimeResources
 	Reconcile(localInterface string, sharedInterfaces []string, hostAddresses []netip.Addr) error
 	HealthCheck(localInterface string, sharedInterfaces []string, hostAddresses []netip.Addr) (bool, error)
 	RepairInfrastructure() (bool, error)
 	AttachmentStateChanged(localInterface string, sharedInterfaces []string) (bool, error)
 	AttachmentDiagnostics() []core.AttachmentInfo
 	UpdateHostAddresses(hostAddresses []netip.Addr) error
+	SetNetworkGeneration(generation uint32) error
 	Disable() error
 	IsClosed() bool
 	Close() error
+}
+
+// RuntimeResources includes the actual caller-owned native hooks and private
+// lookup object in addition to the backend's shared resources.
+func (d *tcDataPlane) RuntimeResources() (resources core.RuntimeResources) {
+	d.access.Lock()
+	defer d.access.Unlock()
+	if d.backend == nil {
+		return
+	}
+	resources = d.backend.RuntimeResources()
+	if d.delivery != nil {
+		extra := rawTCBackend(d.backend).DeliveryResources(d.delivery.netkitPrograms, d.delivery.privateLookup)
+		resources.Programs = append(resources.Programs, extra.Programs...)
+		resources.Maps = append(resources.Maps, extra.Maps...)
+		resources.Error = E.Errors(resources.Error, extra.Error)
+	}
+	return
+}
+
+// SetNetworkGeneration revokes private-entry gates before replacing the pair.
+// Legacy tuple-validated delivery requires no pair replacement.
+func (d *tcDataPlane) SetNetworkGeneration(generation uint32) error {
+	d.access.Lock()
+	if d.backend == nil || d.closing {
+		d.access.Unlock()
+		return E.New("TC eBPF data plane is closed")
+	}
+	err := d.backend.SetNetworkGeneration(generation)
+	rebuild := err == nil && d.delivery != nil && d.delivery.privateLookup != nil &&
+		d.delivery.privateGeneration != rawTCBackend(d.backend).NetworkGeneration()
+	d.access.Unlock()
+	if err != nil || !rebuild {
+		return err
+	}
+	_, err = d.repairInfrastructure()
+	return err
 }
 
 // TCRuntimeConfig contains only mechanism-level startup state.
@@ -140,20 +177,46 @@ func (d *tcDataPlane) TCDiagnostics() core.TCDiagnostics {
 		}
 	}
 	listenerLookupMode := ""
+	udpListenerLookupMode := ""
+	udpListenerLookupFallback := ""
 	requiresRebuild := false
-	if d.backend != nil && !d.backend.IsClosed() {
-		listenerLookupMode = d.backend.TCPListenerLookupMode()
-		requiresRebuild = d.backend.RequiresRebuild()
+	selections := make(core.BackendSelections)
+	if d.backend != nil {
+		selections, listenerLookupMode, udpListenerLookupMode, requiresRebuild = d.backend.SelectionSnapshot()
+		if selections == nil {
+			selections = make(core.BackendSelections)
+		}
 	}
+	if d.delivery != nil {
+		udpListenerLookupMode = d.delivery.udpLookupMode
+		udpListenerLookupFallback = d.delivery.udpLookupFallback
+		selections["delivery_link"] = d.delivery.deliverySelection.Snapshot()
+		selections["delivery_hook"] = d.delivery.hookSelection.Snapshot()
+		if udpListenerLookupMode != "" {
+			selection := selections["udp_sk_lookup"]
+			selection.Verify(udpListenerLookupMode, "attach")
+			selection.FallbackReason = udpListenerLookupFallback
+			if d.delivery.udpLookupSelection != nil {
+				selection = d.delivery.udpLookupSelection.Snapshot()
+			}
+			selections["udp_delivery"] = selection
+		}
+	}
+	// The optional object may be loaded but not attached. Only udp_delivery
+	// describes the live dispatch path; keep the object's evidence in that state.
+	delete(selections, "udp_sk_lookup")
 	return core.TCDiagnostics{
-		NetworkInfo:            info,
-		ListenerLookupMode:     listenerLookupMode,
-		AttachmentMode:         mode,
-		AttachmentCount:        len(d.attachments),
-		RetiredAttachmentCount: len(d.retiredAttachments),
-		RetiredDeliveryCount:   len(d.retiredDeliveries),
-		Priority:               d.priority,
-		RequiresRebuild:        requiresRebuild,
+		Selections:                selections,
+		NetworkInfo:               info,
+		ListenerLookupMode:        listenerLookupMode,
+		UDPListenerLookupMode:     udpListenerLookupMode,
+		UDPListenerLookupFallback: udpListenerLookupFallback,
+		AttachmentMode:            mode,
+		AttachmentCount:           len(d.attachments),
+		RetiredAttachmentCount:    len(d.retiredAttachments),
+		RetiredDeliveryCount:      len(d.retiredDeliveries),
+		Priority:                  d.priority,
+		RequiresRebuild:           requiresRebuild,
 	}
 }
 

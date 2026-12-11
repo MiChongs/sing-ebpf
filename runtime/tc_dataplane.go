@@ -75,6 +75,7 @@ type tcxAttachedLink interface {
 }
 
 type tcInterfaceAttachment struct {
+	selection      commonEBPF.BackendSelection
 	interfaceName  string
 	interfaceIndex int
 	framing        commonEBPF.TCLinkFraming
@@ -104,15 +105,27 @@ type tcInterfaceAttachment struct {
 }
 
 type tcDeliveryLink struct {
-	namespace    *TCNamespace
-	returnFilter *netlink.BpfFilter
-	enableIPv6   bool
-	replyMTU     int
-	redirectName string
-	deliveryName string
-	redirect     netlink.Link
-	delivery     netlink.Link
-	filter       *netlink.BpfFilter
+	deliverySelection  commonEBPF.BackendSelection
+	hookSelection      commonEBPF.BackendSelection
+	deliveryHook       link.Link
+	returnHook         link.Link
+	netkitPrograms     []*CiliumEBPF.Program
+	privateLookup      *CiliumEBPF.Collection
+	privateLookupLink  link.Link
+	privateGeneration  uint32
+	udpLookupSelection *commonEBPF.BackendSelection
+	namespace          *TCNamespace
+	returnFilter       *netlink.BpfFilter
+	udpLookupLink      link.Link
+	udpLookupMode      string
+	udpLookupFallback  string
+	enableIPv6         bool
+	replyMTU           int
+	redirectName       string
+	deliveryName       string
+	redirect           netlink.Link
+	delivery           netlink.Link
+	filter             *netlink.BpfFilter
 	// deliveryMAC is the private end's address programmed into the backend
 	// as every redirected frame's destination.
 	deliveryMAC commonEBPF.MACAddress
@@ -366,9 +379,13 @@ func (d *tcDataPlane) attachmentDiagnostics() []commonEBPF.AttachmentInfo {
 			InterfaceIndex: attachment.interfaceIndex,
 			Role:           attachment.role.String(),
 			Framing:        attachment.framing.String(),
-			Mechanism:      attachment.attachmentType,
-			ICMPEchoReply:  icmpEchoReply,
-			Slot:           attachment.slot,
+			Selections: commonEBPF.BackendSelections{
+				"attachment": attachment.selection.Snapshot(),
+				"framing":    {Requested: "auto", Probed: "unknown", Verified: true, Selected: attachment.framing.String(), Stage: "interface_classification"},
+			},
+			Mechanism:     attachment.attachmentType,
+			ICMPEchoReply: icmpEchoReply,
+			Slot:          attachment.slot,
 		})
 	}
 	slices.SortFunc(diagnostics, func(a, b commonEBPF.AttachmentInfo) int {
@@ -417,6 +434,7 @@ func attachTCInterfaceWithLock(
 	lockOwned bool,
 ) (*tcInterfaceAttachment, error) {
 	attachment := &tcInterfaceAttachment{
+		selection:     commonEBPF.BackendSelection{Requested: "tcx", Probed: "unknown", Stage: "attach"},
 		interfaceName: interfaceName, interfaceIndex: state.index,
 		framing: state.framing, role: state.role, slot: tcLockSlot(interfaceLock),
 		lock: interfaceLock, lockOwned: lockOwned,
@@ -449,10 +467,14 @@ func attachTCInterfaceWithLock(
 		if tcxErr == nil && tcxAttachment {
 			tcxSupport.Store(tcxSupportAvailable)
 			attachment.attachmentType = "tcx"
+			attachment.selection.Verify("tcx", "attach")
 			return attachment, nil
 		}
 		if attachment.hasAttachedResources() {
 			return cleanup(tcxErr)
+		}
+		if tcxErr != nil {
+			attachment.selection.Reject("tcx", "attach", "tcx_attach_unavailable", tcxErr)
 		}
 		if tcxUnsupportedError(tcxErr) {
 			tcxSupport.CompareAndSwap(tcxSupportUnknown, tcxSupportUnavailable)
@@ -462,6 +484,7 @@ func attachTCInterfaceWithLock(
 		return cleanup(E.Cause(err, "ensure TC clsact on interface ", interfaceName))
 	}
 	attachment.attachmentType = "clsact"
+	attachment.selection.Verify("clsact", "attach")
 	if state.role.local {
 		attachment.localFilter, err = attachment.attachSlotFilter(
 			link,

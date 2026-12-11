@@ -112,9 +112,14 @@ func prepareCgroupMaps(runtimeState *cgroupRuntime, capacity CgroupMapCapacity, 
 		overrides["cgroup_socket_bypass"] = mapSpecOverride{
 			name: "sb_cg_sock_byp", mapType: CiliumEBPF.Hash, maxEntries: 1, flags: bpfFlagNoPrealloc,
 		}
-		setMapMetadata(overrides, mapMetadata{category: MapCategoryRuntime, admissionCritical: true}, "cgroup_socket_bypass")
+		setMapMetadata(overrides, selfBypassMapMetadata, "cgroup_socket_bypass")
 	}
 	ringbufSupported := features.HaveMapType(CiliumEBPF.RingBuf) == nil
+	if runtimeState.selections != nil {
+		selection := runtimeState.selections["udp_release"]
+		selection.Probed = probeStatus(runtimeState.socket_release_supported && ringbufSupported)
+		runtimeState.selections["udp_release"] = selection
+	}
 	if runtimeState.socket_release_supported && !ringbufSupported {
 		runtimeState.udp_release_fallback_reason = "ringbuf_unsupported"
 	}
@@ -126,14 +131,19 @@ func prepareCgroupMaps(runtimeState *cgroupRuntime, capacity CgroupMapCapacity, 
 			name: "sb_cg_rel_evt", mapType: CiliumEBPF.RingBuf, maxEntries: cgroupUDPReleaseRingSize,
 		}
 	}
+	// Watch inserts are best effort in BPF. A full watch map must not make the
+	// runtime appear admission-critical or degrade the whole map report.
+	setMapMetadata(overrides, mapMetadata{category: MapCategoryRuntime}, "cgroup_udp_release_watch")
 	var err error
 	runtimeState.maps, err = loadObjectMaps(loadSpec, overrides)
 	if err != nil && overrides["cgroup_udp_release_events"].mapType == CiliumEBPF.RingBuf {
+		runtimeState.rejectSelection("udp_release", "ringbuf", "map_create", "ringbuf_map_load_failed", err)
 		runtimeState.udp_release_fallback_reason = "ringbuf_map_load_failed"
 		delete(overrides, "cgroup_udp_release_events")
 		overrides["cgroup_udp_release_watch"] = mapSpecOverride{
 			name: "sb_cg_rel_watch", mapType: CiliumEBPF.Hash, maxEntries: 1, flags: bpfFlagNoPrealloc,
 		}
+		setMapMetadata(overrides, mapMetadata{category: MapCategoryRuntime}, "cgroup_udp_release_watch")
 		runtimeState.maps, err = loadObjectMaps(loadSpec, overrides)
 	}
 	if err != nil {
@@ -161,6 +171,7 @@ func prepareCgroupMaps(runtimeState *cgroupRuntime, capacity CgroupMapCapacity, 
 			runtimeState.udp_release_reader = reader
 			runtimeState.udp_release_observer = true
 		} else {
+			runtimeState.rejectSelection("udp_release", "ringbuf", "reader_create", "ringbuf_reader_unavailable", readerErr)
 			runtimeState.udp_release_fallback_reason = "ringbuf_reader_unavailable"
 			_ = events.Close()
 			delete(runtimeState.maps, "cgroup_udp_release_events")

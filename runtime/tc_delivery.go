@@ -45,7 +45,7 @@ func tcDeliveryMACAddress(link netlink.Link) (commonEBPF.MACAddress, bool) {
 	return address, true
 }
 
-func nextTCVethNames() (string, string, error) {
+func nextTCDeliveryNames() (string, string, error) {
 	for range 1024 {
 		sequence := tcVethSequence.Add(1)
 		suffix := fmt.Sprintf("%04x%04x", uint32(os.Getpid())&0xffff, sequence&0xffff)
@@ -99,7 +99,7 @@ func setTCSysctl(path, value string) (bool, error) {
 }
 
 func (d *tcDeliveryLink) IsClosed() bool {
-	return d == nil || d.filter == nil && d.returnFilter == nil && d.redirect == nil && d.delivery == nil
+	return d == nil || d.filter == nil && d.returnFilter == nil && d.deliveryHook == nil && d.returnHook == nil && len(d.netkitPrograms) == 0 && d.privateLookup == nil && d.privateLookupLink == nil && d.udpLookupLink == nil && d.redirect == nil && d.delivery == nil
 }
 
 func (d *tcDeliveryLink) Close() error {

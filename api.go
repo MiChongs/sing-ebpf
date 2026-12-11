@@ -41,6 +41,8 @@ type (
 	AttachmentInfo                 = core.AttachmentInfo
 	TCNetworkInfo                  = core.TCNetworkInfo
 	TCDiagnostics                  = core.TCDiagnostics
+	BackendSelection               = core.BackendSelection
+	BackendSelections              = core.BackendSelections
 	SelfBypassCgroupConfig         = core.SelfBypassCgroupConfig
 	SelfBypassMode                 = core.SelfBypassMode
 	SelfBypassDiagnostics          = core.SelfBypassDiagnostics
@@ -61,6 +63,7 @@ type (
 	RuntimeState                   = core.RuntimeState
 	RuntimeResources               = core.RuntimeResources
 	MapCategory                    = core.MapCategory
+	MapSemantics                   = core.MapSemantics
 	MapOccupancy                   = core.MapOccupancy
 	MapEntryCount                  = core.MapEntryCount
 	MapOccupancyReport             = core.MapOccupancyReport
@@ -68,6 +71,9 @@ type (
 	CgroupDiagnostics              = core.CgroupDiagnostics
 	UDPReleaseEvent                = core.UDPReleaseEvent
 	UDPRecoverySweepResult         = core.UDPRecoverySweepResult
+	UDPSocketReclaimResult         = core.UDPSocketReclaimResult
+	UDPSocketLivenessWork          = core.UDPSocketLivenessWork
+	UDPDestroyReader               = core.UDPDestroyReader
 )
 
 const (
@@ -79,6 +85,12 @@ const (
 	CgroupUDPStatUDPPeerFailure           = core.CgroupUDPStatUDPPeerFailure
 	CgroupUDPStatTCPPeerFailure           = core.CgroupUDPStatTCPPeerFailure
 	CgroupUDPStatUDPRecoveryFailure       = core.CgroupUDPStatUDPRecoveryFailure
+)
+
+const (
+	UDPSocketReclaimNotRequired      = core.UDPSocketReclaimNotRequired
+	UDPSocketReclaimForeignNamespace = core.UDPSocketReclaimForeignNamespace
+	UDPSocketReclaimDiagUnavailable  = core.UDPSocketReclaimDiagUnavailable
 )
 
 const (
@@ -147,6 +159,14 @@ const (
 // 15+ netd keeps on the root socket-address hooks, is not refused: it is
 // replaced for the backend's lifetime and restored on detach.
 var ErrCgroupHookOccupied = core.ErrCgroupHookOccupied
+
+// ErrTCAssignmentNotFound and ErrTCAssignmentStale classify userspace TC
+// assignment lookup failures without exposing map or ABI implementation
+// details. Both may wrap a kernel ENOENT and are matched with errors.Is.
+var (
+	ErrTCAssignmentNotFound = core.ErrTCAssignmentNotFound
+	ErrTCAssignmentStale    = core.ErrTCAssignmentStale
+)
 
 type SelfBypass struct {
 	core.SelfBypassHandle
@@ -358,6 +378,18 @@ func (b *TCBackend) RegisterTCPListener(ipv6 bool, fd int) error {
 	return core.UnwrapTCBackend(b).RegisterTCPListener(ipv6, fd)
 }
 
+func (b *TCBackend) Selections() BackendSelections {
+	return core.UnwrapTCBackend(b).Selections()
+}
+
+func (b *TCBackend) SelectionSnapshot() (BackendSelections, string, string, bool) {
+	return core.UnwrapTCBackend(b).SelectionSnapshot()
+}
+
+func (b *TCBackend) RegisterUDPListener(ipv6 bool, fd int) error {
+	return core.UnwrapTCBackend(b).RegisterUDPListener(ipv6, fd)
+}
+
 func (b *TCBackend) LookupAssignment(protocol uint8, source, destination netip.AddrPort, interfaceIndex uint32, remove bool) (TCAssignment, error) {
 	return core.UnwrapTCBackend(b).LookupAssignment(protocol, source, destination, interfaceIndex, remove)
 }
@@ -433,6 +465,10 @@ func (b *TCBackend) UpdateSharedDestinationDecisions(decisions []CIDRDecision) (
 func (b *TCBackend) TCPListenerLookupMode() string {
 	return core.UnwrapTCBackend(b).TCPListenerLookupMode()
 }
+
+func (b *TCBackend) UDPListenerLookupMode() string {
+	return core.UnwrapTCBackend(b).UDPListenerLookupMode()
+}
 func (b *TCBackend) RequiresRebuild() bool {
 	return b != nil && core.UnwrapTCBackend(b).RequiresRebuild()
 }
@@ -464,6 +500,10 @@ func (b *TCBackend) Close() error {
 
 type SharedPacketRewriteBackend struct {
 	core.SharedPacketRewriteBackendHandle
+}
+
+func (b *SharedPacketRewriteBackend) Selections() BackendSelections {
+	return core.UnwrapSharedPacketRewriteBackend(b).Selections()
 }
 
 func PrepareSharedPacketRewrite(config SharedPacketRewriteConfig) (*SharedPacketRewriteBackend, error) {

@@ -207,6 +207,19 @@ func testTCIsolatedRoundTrip(t *testing.T, rawIP, shared, ipv6, seeded, listener
 	if mode := backend.TCPListenerLookupMode(); mode != wantMode {
 		t.Fatalf("listener lookup mode = %q, want %q", mode, wantMode)
 	}
+	udpRaw, err := udp.(*net.UDPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = udpRaw.Control(func(fd uintptr) {
+		registerErr = backend.RegisterUDPListener(ipv6, int(fd))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if registerErr != nil {
+		t.Fatal(registerErr)
+	}
+	skLookupReady := rawTCBackend(backend).UDPSKLookupReady()
 	localInterface := host.Attrs().Name
 	var sharedInterfaces []string
 	if shared {
@@ -220,6 +233,32 @@ func testTCIsolatedRoundTrip(t *testing.T, rawIP, shared, ipv6, seeded, listener
 	if err != nil {
 		t.Fatal(err)
 	}
+	if skLookupReady && d.delivery.udpLookupMode != "sk_lookup" && d.delivery.udpLookupMode != "private_sk_lookup" {
+		t.Logf("UDP SK_LOOKUP attach fell back to %s (%s)", d.delivery.udpLookupMode, d.delivery.udpLookupFallback)
+	}
+	selection := d.delivery.deliverySelection.Selected
+	t.Logf("isolated delivery_link=%s", selection)
+	if want := os.Getenv("SING_EBPF_TEST_DELIVERY_LINK"); want != "" && selection != want {
+		t.Fatalf("delivery selection=%+v, want %s", d.delivery.deliverySelection, want)
+	}
+	if want := os.Getenv("SING_EBPF_TEST_DELIVERY_HOOK"); want != "" && rawTCBackend(backend).PrivateLookupReady() && d.delivery.hookSelection.Selected != want {
+		t.Fatalf("delivery hook=%+v, want %s", d.delivery.hookSelection, want)
+	}
+	t.Logf("delivery hook=%+v", d.delivery.hookSelection)
+	if d.delivery.privateLookup != nil {
+		resources := d.RuntimeResources()
+		if resources.Error != nil {
+			t.Fatal(resources.Error)
+		}
+		found := false
+		for _, program := range resources.Programs {
+			found = found || program.Name == "sb_private_lkup"
+		}
+		if !found {
+			t.Fatal("native private lookup missing from owned resource diagnostics")
+		}
+	}
+	t.Logf("UDP listener=%s sk_lookup_ready=%v delivery_mode=%s fallback=%s", backend.UDPListenerLookupMode(), skLookupReady, d.delivery.udpLookupMode, d.delivery.udpLookupFallback)
 	if err = backend.Enable(); err != nil {
 		t.Fatal(err)
 	}
@@ -271,6 +310,12 @@ func testTCIsolatedRoundTrip(t *testing.T, rawIP, shared, ipv6, seeded, listener
 	if err != nil || assignment.InterfaceIndex != uint32(host.Attrs().Index) {
 		t.Fatalf("assignment=%+v err=%v", assignment, err)
 	}
+	if !shared && assignment.SocketCookie == 0 {
+		t.Fatal("local UDP assignment lost its socket identity")
+	}
+	if shared && assignment.SocketCookie != 0 {
+		t.Fatalf("shared UDP assignment has local socket cookie %d", assignment.SocketCookie)
+	}
 	var reply net.PacketConn
 	err = n.with(func() error {
 		var err error
@@ -313,7 +358,8 @@ func testTCIsolatedRoundTrip(t *testing.T, rawIP, shared, ipv6, seeded, listener
 		stats, _ := backend.Stats()
 		t.Fatalf("large UDP reply: bytes=%d err=%v stats=%+v", count, err, stats)
 	}
-	// TCP's assignment is consumed on accept; its return record must survive.
+	// TCP's setup metadata is consumed on accept when the map supports it;
+	// otherwise bounded maintenance owns it. Its return record must survive.
 	var tcpClient net.Conn
 	err = clientDo(func() error {
 		var err error
@@ -334,7 +380,8 @@ func testTCIsolatedRoundTrip(t *testing.T, rawIP, shared, ipv6, seeded, listener
 	if accepted.LocalAddr().String() != endpoint || accepted.RemoteAddr().String() != tcpClient.LocalAddr().String() {
 		t.Fatalf("TCP tuple changed: %v -> %v", accepted.RemoteAddr(), accepted.LocalAddr())
 	}
-	if _, err = backend.LookupAssignment(commonEBPF.ProtocolTCP, netip.MustParseAddrPort(accepted.RemoteAddr().String()), netip.MustParseAddrPort(endpoint), 0, true); err != nil {
+	tcpAssignment, err := backend.LookupAssignment(commonEBPF.ProtocolTCP, netip.MustParseAddrPort(accepted.RemoteAddr().String()), netip.MustParseAddrPort(endpoint), 0, true)
+	if err != nil {
 		t.Fatal(err)
 	}
 	accepted.SetDeadline(time.Now().Add(3 * time.Second))
@@ -353,8 +400,18 @@ func testTCIsolatedRoundTrip(t *testing.T, rawIP, shared, ipv6, seeded, listener
 	if _, err = io.ReadFull(accepted, buffer[:11]); err != nil || string(buffer[:11]) != "tcp request" {
 		t.Fatalf("TCP request %q: %v", buffer[:11], err)
 	}
-	if assignment, err := backend.LookupAssignment(commonEBPF.ProtocolTCP, netip.MustParseAddrPort(accepted.RemoteAddr().String()), netip.MustParseAddrPort(endpoint), 0, false); !errors.Is(err, unix.ENOENT) {
-		t.Fatalf("established TCP segments recreated the consumed assignment: %+v err=%v", assignment, err)
+	assignment, err = backend.LookupAssignment(commonEBPF.ProtocolTCP, netip.MustParseAddrPort(accepted.RemoteAddr().String()), netip.MustParseAddrPort(endpoint), 0, false)
+	switch selection := backend.Selections()["tcp_assignment_consume"]; selection.Selected {
+	case "lookup_and_delete":
+		if !errors.Is(err, unix.ENOENT) {
+			t.Fatalf("established TCP segments recreated the consumed assignment: %+v err=%v", assignment, err)
+		}
+	case "lookup_only":
+		if err != nil || assignment != tcpAssignment {
+			t.Fatalf("established TCP segments changed retained metadata: before=%+v after=%+v err=%v", tcpAssignment, assignment, err)
+		}
+	default:
+		t.Fatalf("TCP consume command was not verified: %+v", selection)
 	}
 	// The listener side closing first must not leave a TIME_WAIT socket for
 	// the tuple. A client reusing it would send a SYN that the delivery lookup
@@ -406,7 +463,7 @@ func testTCIsolatedRoundTrip(t *testing.T, rawIP, shared, ipv6, seeded, listener
 	if healthy, err := d.healthCheck(localInterface, sharedInterfaces, nil); err != nil || !healthy {
 		t.Fatalf("health=%v err=%v", healthy, err)
 	}
-	for _, fault := range []string{"mtu", "return_filter", "delivery_filter", "delivery_mac", "time_wait", "veth"} {
+	for _, fault := range []string{"mtu", "return_filter", "delivery_filter", "delivery_mac", "time_wait", "generation", "veth"} {
 		switch fault {
 		case "time_wait":
 			err = n.with(func() error {
@@ -415,10 +472,39 @@ func testTCIsolatedRoundTrip(t *testing.T, rawIP, shared, ipv6, seeded, listener
 			})
 		case "mtu":
 			err = netlink.LinkSetMTU(host, 1280)
+		case "generation":
+			// Model a caller advancing the backend directly. The watchdog must
+			// replace a revoked private gate instead of declaring it healthy.
+			if d.delivery.privateLookup == nil {
+				continue
+			}
+			err = backend.SetNetworkGeneration(d.delivery.privateGeneration + 1)
+			if err == nil {
+				// The old, still-attached gate must reject a new-generation
+				// packet before the watchdog replaces the delivery pair.
+				if _, err = client.Write([]byte("revoked-entry")); err != nil {
+					t.Fatal(err)
+				}
+				udp.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+				if _, _, readErr := udp.ReadFrom(make([]byte, 64)); readErr == nil {
+					t.Fatal("retired private entry delivered a packet")
+				} else if timeout, ok := readErr.(net.Error); !ok || !timeout.Timeout() {
+					t.Fatal(readErr)
+				}
+				udp.SetReadDeadline(time.Time{})
+			}
 		case "return_filter":
-			err = netlink.FilterDel(d.delivery.returnFilter)
+			if d.delivery.returnHook != nil {
+				err = d.delivery.returnHook.Close()
+			} else {
+				err = netlink.FilterDel(d.delivery.returnFilter)
+			}
 		case "delivery_filter":
-			err = n.with(func() error { return netlink.FilterDel(d.delivery.filter) })
+			if d.delivery.deliveryHook != nil {
+				err = d.delivery.deliveryHook.Close()
+			} else {
+				err = n.with(func() error { return netlink.FilterDel(d.delivery.filter) })
+			}
 		case "delivery_mac":
 			// The backend must follow a changed private-end address, or every
 			// redirected frame is dropped as PACKET_OTHERHOST.
@@ -436,6 +522,9 @@ func testTCIsolatedRoundTrip(t *testing.T, rawIP, shared, ipv6, seeded, listener
 		}
 		if changed, err := d.repairInfrastructure(); err != nil || !changed {
 			t.Fatalf("%s not repaired: changed=%v err=%v", fault, changed, err)
+		}
+		if want := os.Getenv("SING_EBPF_TEST_DELIVERY_LINK"); want != "" && d.delivery.deliverySelection.Selected != want {
+			t.Fatalf("%s changed delivery backend: %+v, want %s", fault, d.delivery.deliverySelection, want)
 		}
 		if healthy, err := d.healthCheck(localInterface, sharedInterfaces, nil); err != nil || !healthy {
 			t.Fatalf("%s unhealthy after repair: %v", fault, err)
@@ -562,4 +651,92 @@ func isolatedTimeWaitSockets(t *testing.T, n *TCNamespace, clientPort int) int {
 		t.Fatal(err)
 	}
 	return count
+}
+
+func TestTCIsolatedTCPOnlyOmitsUDPDeliveryDiagnosticsIntegration(t *testing.T) {
+	enterTestNetworkNamespace(t)
+	veth := &netlink.Veth{
+		LinkAttrs: netlink.LinkAttrs{Name: "sbtcp0"},
+		PeerName:  "sbtcp1",
+	}
+	if err := netlink.LinkAdd(veth); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = netlink.LinkDel(veth) }()
+	host, err := netlink.LinkByName("sbtcp0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = netlink.LinkSetUp(host); err != nil {
+		t.Fatal(err)
+	}
+	n, err := NewTCNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	config := isolatedTestListenConfig(false)
+	var tcp net.Listener
+	var port int
+	err = n.with(func() error {
+		var listenErr error
+		tcp, listenErr = config.Listen(context.Background(), "tcp4", ":0")
+		if listenErr != nil {
+			return listenErr
+		}
+		port = tcp.Addr().(*net.TCPAddr).Port
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	policy, err := commonEBPF.CompileActionPolicy(commonEBPF.ActionPolicy{
+		Local: commonEBPF.ActionScope{Default: commonEBPF.DecisionIntercept},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := commonEBPF.PrepareTC(commonEBPF.TCConfig{
+		ListenerPort:       uint16(port),
+		EnableLocal:        true,
+		EnableIPv4:         true,
+		EnableTCP:          true,
+		EnableUDP:          false,
+		Policy:             policy,
+		AssignmentCapacity: 64,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	raw, _ := tcp.(*net.TCPListener).SyscallConn()
+	var registerErr error
+	if err = raw.Control(func(fd uintptr) {
+		registerErr = backend.RegisterTCPListener(false, int(fd))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if registerErr != nil {
+		t.Fatal(registerErr)
+	}
+	if mode := backend.UDPListenerLookupMode(); mode != "" {
+		t.Fatalf("TCP-only backend UDPListenerLookupMode = %q, want empty", mode)
+	}
+	d, err := startTCDataPlane(backend, false, host.Attrs().Name, nil, nil, false, 2, n)
+	if d != nil {
+		defer d.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnostics := d.TCDiagnostics()
+	if diagnostics.UDPListenerLookupMode != "" {
+		t.Fatalf("TCP-only TCDiagnostics UDPListenerLookupMode = %q, want empty", diagnostics.UDPListenerLookupMode)
+	}
+	for _, key := range []string{"udp_delivery", "udp_listener", "udp_sk_lookup"} {
+		if selection, ok := diagnostics.Selections[key]; ok {
+			t.Fatalf("TCP-only TCDiagnostics unexpectedly reported %s: %+v", key, selection)
+		}
+	}
 }

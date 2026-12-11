@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	commonEBPF "github.com/MiChongs/sing-ebpf"
+	"github.com/cilium/ebpf/link"
 	"github.com/sagernet/netlink"
 	E "github.com/sagernet/sing/common/exceptions"
 	"golang.org/x/sys/unix"
@@ -17,7 +18,7 @@ import (
 
 const tcReturnFilterHandle = 0x5349
 
-// The veth can carry a full original packet; the route metric constrains only
+// The delivery pair can carry a full original packet; the route metric constrains only
 // replies. The private IP stack performs TCP segmentation/UDP fragmentation
 // before the TC return hook, which otherwise bypasses host IP output.
 func (d *tcDataPlane) isolatedReplyMTU(local string, shared []string) (int, error) {
@@ -51,63 +52,95 @@ func (d *tcDataPlane) inNamespace(block func() error) error {
 }
 
 func (d *tcDataPlane) createIsolatedTCDeliveryLink() (*tcDeliveryLink, error) {
-	hostName, peerName, err := nextTCVethNames()
+	return selectTCDeliveryLink(d.createIsolatedTCDeliveryCandidate)
+}
+
+func selectTCDeliveryLink(candidate func(string) (*tcDeliveryLink, error)) (*tcDeliveryLink, error) {
+	preferred, preferredErr := candidate("netkit")
+	if preferredErr == nil {
+		preferred.deliverySelection = commonEBPF.BackendSelection{Requested: "netkit", Probed: "pass"}
+		preferred.deliverySelection.Verify("netkit", "setup")
+		return preferred, nil
+	}
+	if preferred != nil {
+		if closeErr := preferred.Close(); closeErr != nil {
+			return preferred, E.Errors(preferredErr, closeErr)
+		}
+	}
+	fallback, fallbackErr := candidate("veth")
+	if fallbackErr != nil {
+		if fallback != nil {
+			fallbackErr = E.Errors(fallbackErr, fallback.Close())
+			if !fallback.IsClosed() {
+				return fallback, E.Errors(preferredErr, fallbackErr)
+			}
+		}
+		return nil, E.Errors(preferredErr, fallbackErr)
+	}
+	fallback.deliverySelection = commonEBPF.BackendSelection{Requested: "netkit", Probed: "fail"}
+	fallback.deliverySelection.Reject("netkit", "setup", "netkit_unavailable", preferredErr)
+	fallback.deliverySelection.Verify("veth", "fallback")
+	return fallback, nil
+}
+
+// A candidate owns its pair from successful creation onward, including when a
+// later lookup or attachment fails. Only selectTCDeliveryLink releases it.
+func (d *tcDataPlane) createIsolatedTCDeliveryCandidate(kind string) (*tcDeliveryLink, error) {
+	hostName, peerName, err := nextTCDeliveryNames()
 	if err != nil {
 		return nil, err
 	}
-	hostAddress, err := newTCDeliveryHardwareAddress()
-	if err != nil {
-		return nil, E.Cause(err, "generate TC eBPF redirect link address")
-	}
-	peerAddress, err := newTCDeliveryHardwareAddress()
-	if err != nil {
-		return nil, E.Cause(err, "generate TC eBPF delivery link address")
-	}
 	n := d.namespace
+	var device netlink.Link = &netlink.GenericLink{LinkAttrs: netlink.LinkAttrs{Name: hostName}, LinkType: kind}
+	if kind == "veth" {
+		hostAddress, addressErr := newTCDeliveryHardwareAddress()
+		if addressErr != nil {
+			return nil, E.Cause(addressErr, "generate TC eBPF redirect link address")
+		}
+		peerAddress, addressErr := newTCDeliveryHardwareAddress()
+		if addressErr != nil {
+			return nil, E.Cause(addressErr, "generate TC eBPF delivery link address")
+		}
+		device = &netlink.Veth{
+			LinkAttrs: netlink.LinkAttrs{Name: hostName, MTU: 65535, HardwareAddr: hostAddress},
+			PeerName:  peerName, PeerHardwareAddr: peerAddress, PeerNamespace: netlink.NsFd(n.handle),
+		}
+	}
+	udevSettle := beginTCUdevSettle(hostName)
 	n.access.RLock()
 	if !n.open {
 		n.access.RUnlock()
+		udevSettle.close()
 		return nil, os.ErrClosed
 	}
-	veth := &netlink.Veth{
-		LinkAttrs:        netlink.LinkAttrs{Name: hostName, MTU: 65535, HardwareAddr: hostAddress},
-		PeerName:         peerName,
-		PeerHardwareAddr: peerAddress,
-		PeerNamespace:    netlink.NsFd(n.handle),
+	if kind == "netkit" {
+		err = addTCNetkitPair(hostName, peerName, int(n.handle))
+	} else {
+		err = netlink.LinkAdd(device)
 	}
-	udevSettle := beginTCUdevSettle(hostName)
-	err = netlink.LinkAdd(veth)
 	n.access.RUnlock()
 	if err != nil {
 		udevSettle.close()
-		return nil, E.Cause(err, "create isolated TC veth (CONFIG_VETH and CAP_NET_ADMIN required)")
+		return nil, E.Cause(err, "create isolated TC ", kind, " pair")
 	}
-	owner := &tcDeliveryLink{namespace: n, redirectName: hostName, deliveryName: peerName, redirect: veth, enableIPv6: d.enableIPv6, replyMTU: d.replyMTU}
-	cleanup := func(cause error) (*tcDeliveryLink, error) {
-		err := E.Errors(cause, owner.Close())
-		if owner.IsClosed() {
-			return nil, err
-		}
-		return owner, err
-	}
-	// udev applies link policy and sysctls to the new host end; configuring it
-	// before udev has finished would be undone moments later.
+	owner := &tcDeliveryLink{namespace: n, redirectName: hostName, deliveryName: peerName,
+		redirect: device, enableIPv6: d.enableIPv6, replyMTU: d.replyMTU}
+	// udev may change addresses and sysctls on either type of host link.
 	udevSettle.wait(tcUdevSettleTimeout)
-	owner.redirect, err = d.linkByName()(hostName)
+	host, err := d.linkByName()(hostName)
 	if err != nil {
-		owner.redirect = veth
-		return cleanup(E.Cause(err, "find TC eBPF redirect link"))
+		return owner, E.Cause(err, "find TC eBPF redirect link")
+	}
+	if kind == "netkit" && host.Type() != "netkit" {
+		return owner, E.New("netkit candidate created link type ", host.Type())
+	}
+	owner.redirect = host
+	// Fail before consulting listener state on an incomplete backend.
+	if rawTCBackend(d.backend).IsolatedReturnProgramFD() < 0 {
+		return owner, E.New("TC eBPF program is unavailable")
 	}
 	if err = netlink.LinkSetUp(owner.redirect); err != nil {
-		return cleanup(err)
-	}
-	if err = ensureTCClsact(owner.redirect); err != nil {
-		return cleanup(err)
-	}
-	owner.returnFilter, err = attachTCFilter(owner.redirect, netlink.HANDLE_MIN_INGRESS,
-		rawTCBackend(d.backend).IsolatedReturnProgramFD(), "sb_tc_return", tcReturnFilterHandle, d.priority)
-	if err != nil {
-		return cleanup(err)
+		return owner, err
 	}
 	err = n.with(func() error {
 		var err error
@@ -115,25 +148,54 @@ func (d *tcDataPlane) createIsolatedTCDeliveryLink() (*tcDeliveryLink, error) {
 		if err != nil {
 			return err
 		}
+		if kind == "netkit" && owner.delivery.Type() != "netkit" {
+			return E.New("netkit candidate peer has link type ", owner.delivery.Type())
+		}
 		if _, err = owner.configureIsolatedPeer(true); err != nil {
 			return err
 		}
-		if err = ensureTCClsact(owner.delivery); err != nil {
-			return err
+		lookupProgram := rawTCBackend(d.backend).UDPSKLookupProgram()
+		udpEnabled := rawTCBackend(d.backend).UDPEnabled()
+		switch {
+		case !udpEnabled:
+			// TCP-only runtimes do not have a UDP listener path to optimize.
+		case lookupProgram == nil:
+			owner.udpLookupFallback = "sk_lookup_program_unavailable"
+		case !rawTCBackend(d.backend).UDPSKLookupReady():
+			owner.udpLookupFallback = "sk_lookup_listener_unavailable"
+		default:
+			owner.udpLookupLink, err = link.AttachNetNs(int(n.handle), lookupProgram)
+			if err != nil {
+				selection := commonEBPF.BackendSelection{Requested: "sk_lookup", Probed: "unknown", Stage: "attach"}
+				selection.Reject("sk_lookup", "attach", "sk_lookup_attach_failed", err)
+				owner.udpLookupSelection = &selection
+				owner.udpLookupFallback = "sk_lookup_attach_failed"
+				owner.udpLookupLink = nil
+				err = nil
+			} else {
+				owner.udpLookupMode = "sk_lookup"
+			}
 		}
-		owner.filter, err = attachTCFilter(owner.delivery, netlink.HANDLE_MIN_INGRESS,
-			rawTCBackend(d.backend).DeliveryIngressProgramFD(), "sb_tc_deliver", tcDeliveryFilterHandle, d.priority)
-		return err
+		if udpEnabled && owner.udpLookupMode == "" {
+			owner.udpLookupMode = d.backend.UDPListenerLookupMode()
+		}
+		if owner.udpLookupSelection != nil {
+			owner.udpLookupSelection.Verify(owner.udpLookupMode, "attach")
+		}
+		return nil
 	})
 	if err != nil {
-		return cleanup(E.Cause(err, "configure TC namespace"))
+		return owner, E.Cause(err, "configure TC namespace")
+	}
+	if err = owner.attachIsolatedHooks(d.backend, d.priority); err != nil {
+		return owner, err
 	}
 	mac, valid := tcDeliveryMACAddress(owner.delivery)
 	if !valid {
-		return cleanup(E.New("invalid TC namespace peer MAC"))
+		return owner, E.New("invalid TC namespace peer MAC")
 	}
 	if err = d.backend.SetDeliveryInterface(uint32(owner.redirect.Attrs().Index), mac); err != nil {
-		return cleanup(err)
+		return owner, err
 	}
 	owner.deliveryMAC = mac
 	return owner, nil
@@ -319,7 +381,11 @@ func (d *tcDeliveryLink) healthyIsolated(priority uint16) (bool, error) {
 	if mac, valid := tcDeliveryMACAddress(d.delivery); !valid || mac != d.deliveryMAC {
 		return false, nil
 	}
-	live, err = tcFilterAttached(d.redirect, netlink.HANDLE_MIN_INGRESS, "sb_tc_return", tcReturnFilterHandle, priority)
+	if d.hookSelection.Selected == "clsact" {
+		live, err = tcFilterAttached(d.redirect, netlink.HANDLE_MIN_INGRESS, "sb_tc_return", tcReturnFilterHandle, priority)
+	} else {
+		live, err = d.isolatedHooksHealthy()
+	}
 	if err != nil || !live {
 		return false, err
 	}
@@ -329,9 +395,17 @@ func (d *tcDeliveryLink) healthyIsolated(priority uint16) (bool, error) {
 		if err != nil || !live {
 			return err
 		}
-		live, err = tcFilterAttached(d.delivery, netlink.HANDLE_MIN_INGRESS, "sb_tc_deliver", tcDeliveryFilterHandle, priority)
+		if d.hookSelection.Selected == "clsact" {
+			live, err = tcFilterAttached(d.delivery, netlink.HANDLE_MIN_INGRESS, "sb_tc_deliver", tcDeliveryFilterHandle, priority)
+		}
 		return err
 	})
+	if err == nil && d.udpLookupLink != nil {
+		_, err = d.udpLookupLink.Info()
+		if err != nil {
+			return false, err
+		}
+	}
 	return live, err
 }
 
@@ -339,6 +413,19 @@ func (d *tcDeliveryLink) repairIsolated(backend *commonEBPF.TCBackend, priority 
 	live, err := d.inspectIsolatedLinks()
 	if err != nil || !live {
 		return false, !live, err
+	}
+	if d.udpLookupLink != nil {
+		if _, err = d.udpLookupLink.Info(); err != nil {
+			return false, true, nil
+		}
+	}
+	if d.hookSelection.Selected != "clsact" {
+		if d.privateLookup != nil && d.privateGeneration != rawTCBackend(backend).NetworkGeneration() {
+			return false, true, nil
+		}
+		if healthy, hookErr := d.isolatedHooksHealthy(); hookErr != nil || !healthy {
+			return false, true, hookErr
+		}
 	}
 	changed := false
 	// Anything that changes the private end's address after creation leaves
@@ -359,6 +446,14 @@ func (d *tcDeliveryLink) repairIsolated(backend *commonEBPF.TCBackend, priority 
 			return false, false, err
 		}
 		changed = true
+	}
+	if d.hookSelection.Selected != "clsact" {
+		err = d.namespace.with(func() error {
+			healthy, err := d.configureIsolatedPeer(true)
+			changed = changed || !healthy
+			return err
+		})
+		return changed, false, err
 	}
 	repairFilter := func(link netlink.Link, name string, handle uint16, fd int, target **netlink.BpfFilter) error {
 		attached, err := tcFilterAttached(link, netlink.HANDLE_MIN_INGRESS, name, handle, priority)
@@ -383,12 +478,19 @@ func (d *tcDeliveryLink) repairIsolated(backend *commonEBPF.TCBackend, priority 
 		if err != nil {
 			return err
 		}
-		return repairFilter(d.delivery, "sb_tc_deliver", tcDeliveryFilterHandle, rawTCBackend(backend).DeliveryIngressProgramFD(), &d.filter)
+		deliveryProgramFD := rawTCBackend(backend).DeliveryIngressProgramFD()
+		if d.udpLookupLink != nil {
+			deliveryProgramFD = rawTCBackend(backend).DeliveryIngressSKLookupProgramFD()
+		}
+		return repairFilter(d.delivery, "sb_tc_deliver", tcDeliveryFilterHandle, deliveryProgramFD, &d.filter)
 	})
 	return changed, false, err
 }
 
 func (d *tcDeliveryLink) closeIsolated() error {
+	if err := d.closeDeliveryHooks(); err != nil {
+		return err
+	}
 	if err := detachTCFilterOwned(&d.returnFilter); err != nil {
 		return err
 	}
@@ -396,6 +498,12 @@ func (d *tcDeliveryLink) closeIsolated() error {
 		if err := d.namespace.with(func() error { return detachTCFilterOwned(&d.filter) }); err != nil {
 			return err
 		}
+	}
+	if d.udpLookupLink != nil {
+		if err := d.udpLookupLink.Close(); err != nil {
+			return err
+		}
+		d.udpLookupLink = nil
 	}
 	if d.redirect != nil {
 		// A replaced interface with the same name/index is never ours to delete.

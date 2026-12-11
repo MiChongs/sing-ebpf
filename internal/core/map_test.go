@@ -49,6 +49,9 @@ func TestBatchScanResumesWithinBudget(t *testing.T) {
 	if visited != 11 || scratch.batchEntries != 0 {
 		t.Fatal("incomplete traversal/reset")
 	}
+	if selection := scratch.lookupSupport.selection(); !selection.Verified || selection.Selected != "batch" {
+		t.Fatalf("successful batch scan not verified: %+v", selection)
+	}
 }
 
 func TestBatchScanYieldsAfterShortNonterminalBatch(t *testing.T) {
@@ -99,6 +102,9 @@ func TestCompactMapCapacities(t *testing.T) {
 	}
 	if got := CompactCgroupMapCapacity().SocketBypass; got != 8192 {
 		t.Fatalf("compact cgroup socket-bypass capacity = %d, want 8192", got)
+	}
+	if got := CompactCgroupMapCapacity().UDPRedirect; got != 16384 {
+		t.Fatalf("compact UDP redirect capacity = %d, want 16384", got)
 	}
 	if got := CompactCgroupMapCapacity().UDPFlow; got != 16384 {
 		t.Fatalf("compact UDP flow capacity = %d, want 16384", got)

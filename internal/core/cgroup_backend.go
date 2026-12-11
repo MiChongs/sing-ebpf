@@ -58,6 +58,7 @@ var cgroupProgramDefinitions = [cgroupProgramCount]cgroupProgramDefinition{
 }
 
 type cgroupRuntime struct {
+	selections   BackendSelections
 	cgroupFile   *os.File
 	slot         *InstanceSlot
 	maps         map[string]*CiliumEBPF.Map
@@ -89,8 +90,8 @@ type cgroupRuntime struct {
 	udp_release_fallback_reason string
 	socket_release_supported    bool
 	// sk_storage binds peer restoration to the kernel socket lifetime. It is
-	// selected only when the optional map type and socket-release hook both
-	// exist; older Android/vendor kernels retain the cookie-map fallback.
+	// selected whenever the optional map type and helper exist, independently
+	// of the socket-release hook; other kernels retain the cookie-map fallback.
 	sk_storage bool
 	// getpeername_supported reports Linux 5.8+ getpeername hooks. They are
 	// optional: without them a redirected socket reports its listener token
@@ -240,7 +241,7 @@ func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
 		}
 	}
 	socketReleaseSupported := false
-	skStorage := false
+	skStorage := cgroupSocketStorageSupported()
 	coarseTimeSupported := false
 	if config.EnableUDP {
 		coarseTimeSupported = features.HaveProgramHelper(CiliumEBPF.CGroupSockAddr, asm.FnKtimeGetCoarseNs) == nil
@@ -250,12 +251,12 @@ func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
 			return nil, eBPFOperationError("probe socket release attachment", err)
 		}
 	}
-	if socketReleaseSupported &&
-		features.HaveMapType(CiliumEBPF.SkStorage) == nil &&
-		features.HaveProgramHelper(CiliumEBPF.CGroupSockAddr, asm.FnSkStorageGet) == nil {
-		skStorage = true
-	}
 	runtimeState := &cgroupRuntime{
+		selections: BackendSelections{
+			"udp_storage": {Requested: "sk_storage", Probed: probeStatus(skStorage), Stage: "probe"},
+			"udp_time":    {Requested: "coarse", Probed: probeStatus(coarseTimeSupported), Stage: "probe"},
+			"udp_release": {Requested: "ringbuf", Probed: probeStatus(socketReleaseSupported), Stage: "probe"},
+		},
 		cgroupFile:               cgroupFile,
 		slot:                     slot,
 		maps:                     make(map[string]*CiliumEBPF.Map),
@@ -275,6 +276,7 @@ func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
 	}
 	if err = prepareCgroupMaps(runtimeState, mapCapacity, len(uidPolicyEntries), len(policy.localBypassPortEntries), config.SelfBypassMap, policy.localForce); err != nil {
 		if runtimeState.sk_storage {
+			runtimeState.rejectSelection("udp_storage", "sk_storage", "map_create", "storage_map_load_failed", err)
 			// Map-type probes are advisory on vendor kernels. Retry with the
 			// cookie-map object if SK_STORAGE creation or verifier support is
 			// incomplete despite the positive feature probe.
@@ -333,4 +335,9 @@ func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
 		return nil, err
 	}
 	return backend, nil
+}
+
+func cgroupSocketStorageSupported() bool {
+	return features.HaveMapType(CiliumEBPF.SkStorage) == nil &&
+		features.HaveProgramHelper(CiliumEBPF.CGroupSockAddr, asm.FnSkStorageGet) == nil
 }

@@ -5,7 +5,32 @@ set -euo pipefail
 # require the same loopback setup that ordinary Linux distributions provide.
 ip link set dev lo up
 export SING_EBPF_INTEGRATION=1
+export SING_EBPF_VERIFIER_AUDIT=1
 export PATH="$PWD/.kernel-tests/bin:$PATH"
+
+if [ -n "${SING_EBPF_GKI_PROFILE:-}" ]; then
+  case "$SING_EBPF_GKI_PROFILE" in
+    5.4|5.10) export SING_EBPF_TEST_TCP_CONSUME=lookup_only ;;
+    5.15|6.1|6.6|6.12|6.18) export SING_EBPF_TEST_TCP_CONSUME=lookup_and_delete ;;
+    *) echo "unsupported GKI profile: $SING_EBPF_GKI_PROFILE" >&2; exit 1 ;;
+  esac
+  # GKI profiles test Android common configuration and verifier behaviour.
+  # Vendor-specific hooks and permissions still require physical devices.
+  .kernel-tests/core.test -test.v
+  .kernel-tests/runtime.test -test.v
+  exit
+fi
+
+# These are expectations for pinned test guests, not production version gates.
+# The 5.10 HASH rejects atomic consume; newer guests must exercise that command.
+case "$(uname -r)" in
+  5.10.*) export SING_EBPF_TEST_TCP_CONSUME=lookup_only ;;
+  5.15.*|6.1.*|6.6.*|6.12.*|6.18.*|7.*) export SING_EBPF_TEST_TCP_CONSUME=lookup_and_delete ;;
+esac
+
+case "$(uname -r)" in
+  6.18.*|7.*) export SING_EBPF_TEST_KERNEL_COUNT=required ;;
+esac
 
 # These controlled guests must execute selected positive and negative
 # contracts. A skipped test or empty selection is not compatibility evidence.
@@ -18,6 +43,11 @@ run_required() {
   fi
 }
 
+# These guests explicitly enable inet_diag, unlike arbitrary vendor kernels.
+# Exercise real notifications and cookie ownership even on restricted profiles.
+run_required .kernel-tests/core.test '^(TestUDPDestroyReaderIntegration|TestReclaimDestroyedUDPSocketIntegration)$'
+run_required .kernel-tests/runtime.test '^TestUDPDestroyScheduler.*$'
+
 case "$(uname -r)" in
   4.19.*)
     export SING_EBPF_KERNEL_PROFILE=legacy419
@@ -28,7 +58,23 @@ case "$(uname -r)" in
     run_required .kernel-tests/core.test '^(TestCompatibilityObjectsIntegration|TestCgroupProgramMatrixIntegration|TestCgroupUDPFlowCacheDoesNotOverrideUIDBypass|TestCgroupUDPRecoverySweep.*|TestSharedPacketRewrite.*Integration|TestMapScanBudgetIntegration|TestRuntimeInspectionUsesOwnerIDs)$'
     run_required .kernel-tests/runtime.test '^(TestCompatibilityCgroup(TCP|UDP)RoundTrip|TestSharedRewriteRoundTripIntegration|TestSharedRewriteUDPChecksumDeliveryIntegration|TestSharedRewriteClsactReplacementPreservesICMPEchoReplyFilter|TestICMPEchoSharedRewrite.*)$'
     ;;
+  6.12.*|6.18.*|7.*)
+    export SING_EBPF_TEST_DELIVERY_LINK=netkit
+    export SING_EBPF_TEST_DELIVERY_HOOK=netkit
+    run_required .kernel-tests/core.test '^(TestTCPAssignment.*|TestLookupAssignment.*)$'
+    if [ "${SING_EBPF_TEST_KERNEL_COUNT:-}" = required ]; then
+      run_required .kernel-tests/core.test '^TestKernelMapCountIntegration$'
+    fi
+    run_required .kernel-tests/runtime.test '^TestTCNetkit(Setup|Hook)FallbackIntegration$'
+    run_required .kernel-tests/runtime.test '^TestTCIsolatedRoundTripIntegration$/^raw_ip=/^shared=/^ipv6=/^mptcp=false$'
+    result=0
+    .kernel-tests/core.test -test.v | tee .kernel-tests/core.log || result=$?
+    .kernel-tests/runtime.test -test.v | tee .kernel-tests/runtime.log || result=$?
+    exit "$result"
+    ;;
   *)
+    export SING_EBPF_TEST_DELIVERY_LINK=veth
+    run_required .kernel-tests/core.test '^(TestTCPAssignment.*|TestLookupAssignment.*)$'
     result=0
     .kernel-tests/core.test -test.v || result=$?
     .kernel-tests/runtime.test -test.v || result=$?

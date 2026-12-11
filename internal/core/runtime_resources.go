@@ -77,6 +77,26 @@ func (b *TCBackend) RuntimeResources() (r RuntimeResources) {
 	r.merge(b.icmpEchoReply.RuntimeResources())
 	return
 }
+
+// DeliveryResources snapshots additional programs owned by the runtime. Shared
+// maps retain the backend loader's semantics, even when referenced by a second
+// collection; only the frozen entry gate is new runtime-owned configuration.
+func (b *TCBackend) DeliveryResources(programs []*CiliumEBPF.Program, lookup *CiliumEBPF.Collection) (r RuntimeResources) {
+	b.access.RLock()
+	defer b.access.RUnlock()
+	r.add(programs, nil, nil)
+	if lookup != nil && b.runtime != nil {
+		for _, program := range lookup.Programs {
+			r.add([]*CiliumEBPF.Program{program}, nil, nil)
+		}
+		r.add(nil, lookup.Maps, map[string]mapMetadata{
+			"private_control_map": b.runtime.mapMetadata["tc_control"],
+			"private_listeners":   b.runtime.mapMetadata["tc_listener_sockets"],
+			"private_entry_map":   {category: MapCategoryConfiguredPolicy},
+		})
+	}
+	return
+}
 func (b *CgroupBackend) RuntimeResources() (r RuntimeResources) {
 	if b == nil {
 		return
@@ -118,7 +138,7 @@ func (b *SelfBypass) RuntimeResources() (r RuntimeResources) {
 	b.access.RLock()
 	defer b.access.RUnlock()
 	r.add(b.programs, map[string]*CiliumEBPF.Map{"sockets": b.sockets, "storage": b.storage}, map[string]mapMetadata{
-		"sockets": {category: MapCategoryRuntime, admissionCritical: true, valueKind: mapValueSocketMetadata},
+		"sockets": selfBypassMapMetadata,
 		"storage": {category: MapCategoryRuntime},
 	})
 	return
@@ -136,7 +156,7 @@ func (b *ProcessTracker) RuntimeResources() (r RuntimeResources) {
 		// MetadataMap is the non-evicting, admission-critical SelfBypass map.
 		// Publishing the same semantics from both owners keeps a shared resource
 		// from becoming an artificial diagnostics conflict.
-		"metadata": {category: MapCategoryRuntime, admissionCritical: true, valueKind: mapValueSocketMetadata},
+		"metadata": selfBypassMapMetadata,
 	})
 	return
 }
@@ -168,6 +188,17 @@ func InspectRuntimeResourcesContext(ctx context.Context, owners ...RuntimeResour
 		return true
 	})
 	state := RuntimeState{ProgramsError: resources.Error, MapOccupancy: MapOccupancyReport{Status: "pass"}}
+	var countIDs []CiliumEBPF.MapID
+	for _, resource := range resources.Maps {
+		if resource.info != nil && kernelCountSupported(resource.info.Type) && resource.metadata.valueKind != mapValueSocketMetadata {
+			countIDs = append(countIDs, resource.ID)
+		}
+	}
+	var counterErr error
+	budget.kernelCounts, counterErr = readKernelMapCounts(ctx, countIDs)
+	if counterErr != nil {
+		budget.counterFallback = "kernel_count_unavailable"
+	}
 	if resources.Error != nil {
 		state.MapOccupancy.Error = resources.Error.Error()
 	}

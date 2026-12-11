@@ -27,8 +27,9 @@ is always consumer → sing-ebpf.
 | `internal/bpfgen/` | Checked-in little-/big-endian objects, generated Go bindings, and source/object manifest |
 | `internal/core/` | Raw maps/programs/FDs, loaders, capability selection, probes, and low-level lifecycle owners |
 | root package | Public value types, policy compilation, backend façades, flow operations, and capability results |
-| `runtime/` | TC/TCX attachment, routes/rules, veth/sysctl ownership, topology reconciliation, recovery scheduling, health, and rollback |
+| `runtime/` | TC/TCX attachment, netkit/veth and sysctl ownership, topology reconciliation, recovery scheduling, health, and rollback |
 | `testing/checksumoffload/` | Real-NIC checksum and segmentation-offload verification tool |
+| `docs/` | Mechanism references, platform requirements, diagnostics, consumer integration and design proposals |
 
 Raw kernel handles must stay below `internal/core`. Adding a public accessor to
 an `ebpf.Map`, `ebpf.Program`, link FD, filter handle, or netlink resource is a
@@ -84,8 +85,8 @@ Keep platform claims capability-based and test them separately:
 
 | Environment | Required evidence | Common compatibility risks |
 | --- | --- | --- |
-| Standard Linux | cgroup2 when selected, optional bpffs pins, BPF syscall, TC classifier and selected helper/program loads; privileged namespace tests | distro kernel config, LSM, missing veth/TC modules, route or sysctl policy |
-| OpenWrt | exact target-kernel modules, writable cgroup2 when selected, optional bpffs pins, TC/veth checks where selected, and a real router/interface test | module names/configs vary by target; low RAM and concurrent-flow map pressure |
+| Standard Linux | cgroup2 when selected, optional bpffs pins, BPF syscall, TC classifier and selected helper/program loads; privileged namespace tests | distro kernel config, LSM, missing netkit/veth/TC modules, route or sysctl policy |
+| OpenWrt | exact target-kernel modules, writable cgroup2 when selected, optional bpffs pins, TC netkit/veth checks where selected, and a real router/interface test | module names/configs vary by target; low RAM and concurrent-flow map pressure |
 | Root Android | root-service capability probe, vendor BPF/TC objects, netd coexistence, SELinux audit, interface transition and cleanup test | cgroup single-program owners, vendor backports, bpffs namespace, raw-IP/rmnet framing, hotspot/default-interface changes |
 
 Do not publish a minimum kernel version as a substitute for these checks. Record
@@ -111,7 +112,8 @@ make check
 
 1. clears host include-path environment variables;
 2. compiles every selected object for `bpfel` and `bpfeb` with `-mcpu=v1`;
-3. strips BTF and CO-RE sections;
+3. strips BTF and CO-RE sections from packet objects; the optional map-count
+   iterator retains them for kernel type/kfunc relocation;
 4. regenerates Go bindings; and
 5. records generator, dependency, source, and object hashes in
    `internal/bpfgen/manifest.txt`.
@@ -138,6 +140,26 @@ compile successfully and still corrupt lookup semantics.
 
 ## Capability and fallback changes
 
+### Verifier budget audit
+
+Set `SING_EBPF_VERIFIER_AUDIT=1` when running the TC and cgroup object-selection
+integration matrices. CI records `verified_insns` where available, translated
+instruction bytes and JIT bytes for each actually loaded variant. Modern
+programs reaching 800,000 processed instructions fail the audit, leaving
+headroom below the million-instruction complexity limit. Older kernels may
+not expose the processed count; object-load success remains mandatory.
+
+Compare the same compiler, object selection and kernel before changing
+inlining. Global BPF subprograms can reduce repeated verifier state exploration,
+but are not a throughput optimization by themselves. Keep them out of legacy
+objects unless the compatibility matrix proves their supported argument and
+context rules. If state grows, capture the failed verifier log and identify the
+branch/subprogram responsible before introducing a modern-only variant.
+
+Evaluations of socket marks, BPF timers and conntrack kfuncs are recorded in
+[optional kernel paths](docs/design/optional-kernel-paths.md). They are not
+default capabilities or substitutes for the compatibility maintenance worker.
+
 Kernel release numbers are not positive capability evidence. Vendor kernels
 backport and disable facilities independently. A new optional path needs:
 
@@ -156,10 +178,12 @@ legacy TCP lookup, an MPTCP TCP listener (the Go default since Go 1.24, which a
 SOCKMAP rejects) → listener lookup by port for that family only, which needs a
 wildcard bind, any other listener the SOCKMAP rejects → direct listener lookup
 selected at registration,
-cgroup socket-release notification → bounded LRU cleanup,
+cgroup socket-release notification → bounded LRU cleanup with periodic
+socket-diagnostics reclaim of released sockets, skipped while another network
+namespace is in use or UDP socket diagnostics are unavailable,
 connected TCP/UDP peer state → non-cloned `BPF_MAP_TYPE_SK_STORAGE` when the
-kernel exposes both socket-release and socket-storage support, otherwise the
-cookie-keyed peer maps remain the compatibility path,
+kernel exposes socket-storage support, independently of socket release,
+otherwise the cookie-keyed peer maps remain the compatibility path,
 socket-release probe permission denial → the same bounded LRU cleanup, and
 cgroup getpeername restoration → the original token-peer behavior when the
 optional hook is unavailable,
@@ -177,7 +201,7 @@ The ordinary cgroup hook attach may still use the legacy-exclusive fallback
 after querying for an existing owner, but only for the interception backend
 (which has no other fallback) and the self-bypass hooks in an exclusive process
 cgroup. The only existing owner it replaces, and only for the interception
-backend, is a pass-through recognized in `cgroup_netd.go`: the lone owner of a
+backend, is a pass-through recognized in `internal/core/cgroup_netd.go`: the lone owner of a
 hook in single-program or override mode whose translated instructions reduce to
 `r0 = 1; exit`. Names, BTF and pins vary across netd builds and are consulted
 only when the kernel withholds the instructions. The replacement and the
@@ -200,6 +224,17 @@ On kernels without `BPF_MAP_LOOKUP_AND_DELETE_ELEM`, userspace must not emulate
 atomic consume with separate lookup and delete syscalls. It retains the bounded
 entry and lets normal expiry or LRU cleanup reclaim it. Tests for this path must
 prove that a concurrent replacement is not deleted accidentally.
+
+TCP assignment consumption follows the same rule. Test concurrent publication,
+SYN retransmission before and after consumption, network-generation changes,
+and lookup-only reclamation. ACK/data must not recreate setup metadata; neither
+consumption nor retransmission may remove its return route. TCP never deletes
+the UDP listener mirror. The `tcp_assignment_consume` selection remains
+unverified until a real command succeeds, misses, or selects the unsupported
+fallback; ordinary read-only lookups do not verify it.
+The pinned 5.10 guest must exercise the actual HASH lookup-only fallback; 6.6
+and newer test guests must exercise atomic consumption. These CI expectations
+do not replace runtime command detection.
 
 These fallbacks are kernel-capability compatibility, not transitional API
 compatibility. Keep them while supported Linux and Android kernels may select
@@ -338,8 +373,8 @@ The privileged matrix should cover all affected combinations:
 
 Android vendor behavior, netd coexistence, SELinux, cgroup delegation, raw-IP
 rmnet framing, hotspot transitions, and power/wakeup behavior require a real
-device. Packet rewrite and checksum changes additionally require the physical
-NIC procedure in `testing/checksumoffload`; veth/virtio tests cannot expose
+device. Packet rewrite and checksum changes additionally require the
+[physical-NIC procedure](docs/checksum-offload.md); veth/virtio tests cannot expose
 firmware offload defects.
 
 Record the exact kernel, device, build fingerprint, configuration, selected
@@ -395,9 +430,12 @@ semantics without changing a function signature.
 
 ## Documentation and release gate
 
-Update README/architecture/development documentation when ownership, a public
-API, a fallback, a runtime path, or the generated toolchain changes. Consumer
-documentation owns application configuration and user-visible behavior.
+Update the relevant architecture, data-path, platform, diagnostic or development
+reference when its contract changes. Keep README as the short entry point.
+Consumer documentation owns application configuration and operational guidance;
+implementation and adapter-maintenance details live here under `docs/`.
+Design proposals must state that they are unimplemented and stay separate from
+current capability claims. Keep user documentation translations synchronized.
 
 Before publishing a library revision, require:
 
@@ -417,7 +455,8 @@ commit.
 ## Compatibility CI and performance evidence
 
 `Kernel compatibility` builds checksum-pinned 4.19.325, 5.4.290, 5.10.240 and
-6.6.110 kernels with vmtest 0.18.0:
+6.6.110 kernels with vmtest 0.18.0, plus NETKIT-enabled 6.12.121, 6.18.67
+and 7.3.8 kernels with vmtest 0.18.0:
 
 - 4.19 is a restricted profile: cgroup and shared packet-rewrite TCP/UDP,
   including IPv4/IPv6 object loads, policy fixtures, real bidirectional traffic,
@@ -429,6 +468,9 @@ commit.
   ICMP/clsact replacement. Both legacy
   profiles require packet-rewrite zero-checksum/partial-checksum delivery.
 - 5.10/6.6 run the full namespace suite with optional TCX fallback.
+- 6.12/6.18/7.3 run the full namespace suite and require the isolated delivery
+  transaction to select the L2 netkit pair; the older profiles prove the veth
+  fallback remains operational.
 
 The 4.19/5.4 selections fail on skipped or empty test runs. The IPv4/IPv6 veth
 round-trip fixture uses static neighbors to isolate token rewriting from ARP/NDP
@@ -440,7 +482,28 @@ Benchmark without concurrent compilation:
 and as root here:
 `SING_EBPF_INTEGRATION=1 go test -tags with_ebpf,ebpf_integration ./internal/core -run '^$' -bench BenchmarkTCSharedSteadyFlow`.
 
-On development WSL x86-64, eight-packet loopback receive metadata reuse reduced
-10 allocations/~968 B to 8 allocations/~516–521 B per batch. TC timestamp
-coalescing measured 115–118 kernel ns/packet versus 113–120 before: no clear
-single-core speedup. These are not real-device throughput or latency claims.
+Keep benchmark results with the exact revisions, toolchain, workload and target
+environment in release or measurement reports. One-off WSL microbenchmarks are
+not a standing end-to-end latency or Android throughput guarantee.
+
+### Selection and diagnostic contracts
+
+The ordinary test suite includes injected TC object-load failures, direct-TGID
+verification, per-family listener registration, observed batch-command support,
+selection snapshot isolation, map semantics and recovery scheduling. Keep these
+tests independent of root. Privileged object-selection matrices must additionally
+load the representative objects; a mock loader is not verifier evidence.
+
+For each change, record the preferred and effective mechanisms, attempted
+fallbacks, exact toolchain/kernel and skipped cases. Preserve the restricted
+4.19/5.4 profiles when adding fast-path tests. Do not delete a production
+fallback until the corresponding cross-kernel and Android paths have evidence.
+
+Compare benchmarks sequentially, using the same toolchain and workload with no
+concurrent build. Record allocation and bytes/op as well as timings. UDP
+scratch benchmarks do not measure end-to-end UDP throughput, queue latency or
+physical-interface offloads. For those, use the same device and traffic matrix
+for uplink/downlink, small packets, concurrency and bursts; include P50/P95/P99,
+queue bytes, batch sizes, drops, CPU and memory high-water marks. Distinguish
+SOCKMAP registration from actual SK_LOOKUP attachment, retain batch/per-key
+comparisons, and report unavailable modes rather than treating them as zero.
