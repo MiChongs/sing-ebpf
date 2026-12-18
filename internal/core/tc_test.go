@@ -33,6 +33,9 @@ func TestTCABI(t *testing.T) {
 	if offset := unsafe.Offsetof(tcControl{}.NetworkGeneration); offset != 20 {
 		t.Fatalf("unexpected TC network generation offset: %d", offset)
 	}
+	if size := unsafe.Sizeof(tcBypassPolicy{}); size != 132 {
+		t.Fatalf("unexpected TC bypass policy size: %d", size)
+	}
 	if size := unsafe.Sizeof(tcAssignKey{}); size != 44 {
 		t.Fatalf("unexpected TC assignment key size: %d", size)
 	}

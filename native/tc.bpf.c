@@ -59,6 +59,7 @@
 #define SB_TC_FLAG_HOST_IPV4 (1U << 16)
 #define SB_TC_FLAG_HOST_IPV6 (1U << 17)
 #define SB_TC_FLAG_SHARED_IPV6 (1U << 18)
+#define SB_TC_FLAG_BYPASS_MARK (1U << 19)
 #define SB_TC_FLAG_LOCAL_BYPASS_PORT (1U << 20)
 #define SB_TC_FLAG_SHARED_BYPASS_PORT (1U << 21)
 #define SB_TC_FLAG_SHARED_BYPASS_IPV4 (1U << 22)
@@ -104,6 +105,11 @@ struct sb_tc_control {
     __u32 network_generation;
     __u8 delivery_mac[6];
     __u16 reserved;
+};
+
+struct sb_tc_bypass_policy {
+    __u32 count;
+    struct sb_ebpf_mark_match marks[SB_EBPF_MAX_BYPASS_MARKS];
 };
 
 struct sb_tc_uid_key {
@@ -179,6 +185,9 @@ _Static_assert(__builtin_offsetof(struct sb_tc_control, listener_port) == 16,
     "sb_tc_control listener_port ABI offset");
 _Static_assert(__builtin_offsetof(struct sb_tc_control, network_generation) == 20,
     "sb_tc_control network generation ABI offset");
+_Static_assert(sizeof(struct sb_tc_bypass_policy) == 132, "sb_tc_bypass_policy ABI size");
+_Static_assert(__builtin_offsetof(struct sb_tc_bypass_policy, marks) == 4,
+    "sb_tc_bypass_policy marks ABI offset");
 _Static_assert(sizeof(struct sb_tc_assign_key) == 44, "sb_tc_assign_key ABI size");
 _Static_assert(sizeof(struct sb_tc_assign_value) == 40, "sb_tc_assign_value ABI size");
 _Static_assert(__builtin_offsetof(struct sb_tc_assign_value, socket_cookie) == 0,
@@ -262,6 +271,7 @@ struct ipv6_fragment_header {
     }
 
 MAP(tc_control, __u32, struct sb_tc_control, BPF_MAP_TYPE_ARRAY, 1U);
+MAP(tc_bypass_marks, __u32, struct sb_tc_bypass_policy, BPF_MAP_TYPE_ARRAY, 1U);
 MAP(tc_listener_sockets, __u32, __u32, BPF_MAP_TYPE_SOCKMAP, SB_TC_LISTENER_COUNT);
 /* Assignment ownership is explicit: userspace reclaims entries by generation
  * and activity timestamp. Do not let the kernel silently evict a live flow. */
@@ -894,6 +904,20 @@ INLINE int local_egress_mark(struct __sk_buff *skb, bool ethernet, bool track_pr
     const struct sb_tc_control *control = load_control();
     if (control == 0 || control->enabled == 0U || control->delivery_ifindex == 0U) return TC_ACT_UNSPEC;
     if (skb->ingress_ifindex != 0U) return TC_ACT_UNSPEC;
+    if ((control->flags & SB_TC_FLAG_BYPASS_MARK) != 0U) {
+        __u32 zero = 0U;
+        const struct sb_tc_bypass_policy *policy = map_lookup(&tc_bypass_marks, &zero);
+        if (policy == 0) return TC_ACT_UNSPEC;
+        __u32 mark_count = policy->count;
+        if (mark_count > SB_EBPF_MAX_BYPASS_MARKS) mark_count = SB_EBPF_MAX_BYPASS_MARKS;
+#pragma clang loop unroll(full)
+        for (__u32 index = 0U; index < SB_EBPF_MAX_BYPASS_MARKS; ++index) {
+            if (index < mark_count) {
+                __u32 mask = policy->marks[index].mask;
+                if (mask != 0U && (skb->mark & mask) == policy->marks[index].mark) return TC_ACT_UNSPEC;
+            }
+        }
+    }
     struct sb_tc_assign_key key;
     __u8 source_mac[6];
     __u8 flags = 0U;

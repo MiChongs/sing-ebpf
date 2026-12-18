@@ -107,6 +107,7 @@ type cgroupRuntime struct {
 	bypass_ipv4_policy     bool
 	bypass_ipv6_policy     bool
 	bypass_port_policy     bool
+	bypass_marks           bool
 }
 
 type CgroupBackend struct {
@@ -133,6 +134,7 @@ type CgroupBackend struct {
 	hostIPv4               []netip.Prefix
 	hostIPv6               []netip.Prefix
 	cgroupPath             string
+	netnsCookie            uint64
 	redirectIPv4           netip.Prefix
 	redirectIPv6           netip.Prefix
 	enableIPv6             bool
@@ -143,6 +145,7 @@ type CgroupBackend struct {
 	listenerPort           uint16
 	selfBypass             *SelfBypass
 	selfBypassTGID         uint32
+	bypassMarks            []MarkMatch
 }
 
 func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
@@ -153,6 +156,16 @@ func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
 	policy := config.Policy
 	var err error
 	if err := validateCgroupMapCapacity(mapCapacity); err != nil {
+		return nil, err
+	}
+	// Resolve this before opening a cgroup, claiming slots, or reclaiming hooks.
+	// An unavailable filter must never silently expand the interception scope.
+	netnsCookie, err := prepareCgroupNetnsFilter(config.FilterNetns, config.NetnsCookie)
+	if err != nil {
+		return nil, err
+	}
+	bypassMarks, err := prepareCgroupBypassMarks(config.BypassMarks, config.EnableUDP, config.EnableIPv6)
+	if err != nil {
 		return nil, err
 	}
 	if redirectIPv4.IsValid() {
@@ -268,6 +281,7 @@ func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
 		bypass_ipv4_policy:       len(policy.localInitialBypass.ipv4) > 0,
 		bypass_ipv6_policy:       len(policy.localInitialBypass.ipv6) > 0,
 		bypass_port_policy:       len(policy.localBypassPortEntries) > 0,
+		bypass_marks:             len(bypassMarks) > 0,
 		socket_release_supported: socketReleaseSupported,
 		sk_storage:               skStorage,
 		coarse_time_supported:    coarseTimeSupported,
@@ -309,6 +323,8 @@ func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
 		hostIPv4MapFD:       runtimeState.host_ipv4_map_fd,
 		hostIPv6MapFD:       runtimeState.host_ipv6_map_fd,
 		cgroupPath:          cgroupPath,
+		netnsCookie:         netnsCookie,
+		bypassMarks:         bypassMarks,
 		redirectIPv4:        redirectIPv4,
 		redirectIPv6:        redirectIPv6,
 		forceIPv4:           len(policy.localForce.ipv4) > 0,

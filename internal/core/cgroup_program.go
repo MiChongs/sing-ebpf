@@ -65,7 +65,7 @@ func (b *CgroupBackend) loadCgroupObjectPrograms() ([]*CiliumEBPF.Program, error
 	}
 	normalSelections := selections
 	normalSlots := slots
-	loadSpec := cgroupLoadSpec(b.runtime)
+	loadSpec := withCgroupNetnsFilter(cgroupLoadSpec(b.runtime), b.netnsCookie)
 	normalMaps := b.runtime.maps
 	loaded, err := loadObjectPrograms(loadSpec, normalMaps, normalSelections)
 	if err != nil && (b.runtime.getpeername4_supported || b.runtime.getpeername6_supported) {
@@ -78,7 +78,7 @@ func (b *CgroupBackend) loadCgroupObjectPrograms() ([]*CiliumEBPF.Program, error
 	if err != nil && b.runtime.coarse_time_supported && coarseTimeUnavailable(err) {
 		b.runtime.rejectSelection("udp_time", "coarse", "object_load", "coarse_object_load_failed", err)
 		b.runtime.coarse_time_supported = false
-		loadSpec = cgroupLoadSpec(b.runtime)
+		loadSpec = withCgroupNetnsFilter(cgroupLoadSpec(b.runtime), b.netnsCookie)
 		loaded, err = loadObjectPrograms(loadSpec, normalMaps, normalSelections)
 	}
 	if err != nil {
@@ -119,6 +119,30 @@ func (b *CgroupBackend) loadCgroupObjectPrograms() ([]*CiliumEBPF.Program, error
 }
 
 func cgroupLoadSpec(runtimeState *cgroupRuntime) func() (*CiliumEBPF.CollectionSpec, error) {
+	if runtimeState.bypass_marks {
+		if runtimeState.direct_tgid {
+			if runtimeState.sk_storage {
+				if runtimeState.coarse_time_supported {
+					return loadCgroupTGIDMarkStorageCoarse
+				}
+				return loadCgroupTGIDMarkStorage
+			}
+			if runtimeState.coarse_time_supported {
+				return loadCgroupTGIDMarkCoarse
+			}
+			return loadCgroupTGIDMark
+		}
+		if runtimeState.sk_storage {
+			if runtimeState.coarse_time_supported {
+				return loadCgroupMarkStorageCoarse
+			}
+			return loadCgroupMarkStorage
+		}
+		if runtimeState.coarse_time_supported {
+			return loadCgroupMarkCoarse
+		}
+		return loadCgroupMark
+	}
 	if runtimeState.direct_tgid {
 		if runtimeState.sk_storage {
 			if runtimeState.coarse_time_supported {
@@ -263,6 +287,7 @@ func (b *CgroupBackend) updateCgroupControl(listenerPort uint16) error {
 		LocalBypassPort:    b.runtime.bypass_port_policy,
 		ForceInterceptIPv4: b.forceIPv4,
 		ForceInterceptIPv6: b.forceIPv6,
+		BypassMark:         len(b.bypassMarks) > 0,
 	}.cgroupFlags()
 	if b.runtime.udp_release_observer {
 		flags |= cgroupFlagUDPReleaseNotify
@@ -276,6 +301,13 @@ func (b *CgroupBackend) updateCgroupControl(listenerPort uint16) error {
 		RedirectIPv4HostMask: ipv4HostMask,
 		ListenerPort:         listenerPort,
 		SelfBypassTGID:       b.selfBypassTGID,
+		BypassMarkCount:      uint32(len(b.bypassMarks)),
+	}
+	for index, rule := range b.bypassMarks {
+		if index >= len(control.BypassMarks) {
+			break
+		}
+		control.BypassMarks[index] = cgroupMarkMatch{Mark: rule.Mark, Mask: rule.Mask}
 	}
 	if b.redirectIPv6.IsValid() {
 		address := b.redirectIPv6.Addr().As16()

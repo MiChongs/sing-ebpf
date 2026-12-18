@@ -27,6 +27,26 @@ prefixes. The original destination is stored by token. TCP metadata is consumed
 after accept; UDP retains bounded session state, and recvmsg restores the
 original peer when the listener replies from the token address.
 
+`CgroupConfig.FilterNetns` optionally limits redirects to sockets in the
+network namespace identified by `NetnsCookie`. A zero cookie is resolved from
+a temporary socket in the caller's current namespace; integrations that own
+listeners should pass `SO_NETNS_COOKIE` read from those listener sockets.
+Enabling the filter requires both that socket option and
+`bpf_get_netns_cookie` for cgroup socket-address programs. The helper guard is
+specialized into each selected program at load time, before any map access or
+address rewrite. Unsupported kernels fail preparation; the library does not
+silently widen interception scope. The option is disabled by default, so
+unfiltered objects do not require the helper.
+
+`CgroupConfig.BypassMarks` optionally bypasses local sockets whose `SO_MARK`
+matches a configured `(mark, mask)` pair. This uses `bpf_getsockopt` and is
+checked before action policy; it is disabled when no rules are supplied.
+Preparation verifies the selected connect/sendmsg hooks and reads back a
+marked probe socket. Generic helper support alone is insufficient: upstream
+Linux 5.10 cannot retrieve `SO_MARK`. Unsupported configurations fail before
+the interception backend is prepared; configurations without marks retain
+their existing kernel requirements.
+
 The TCP token map is an LRU map so abandoned attempts cannot permanently exhaust
 it. UDP uses socket-release cleanup when the optional hook is available and a
 bounded LRU variant otherwise. In the LRU variant, the recovery scheduler's
@@ -43,7 +63,11 @@ retained. Reclaimed original destinations enter the recovery map, as socket
 release would. A completed traversal also projects redirect and token map
 occupancy at the fallback interval from the remaining entries and the reclaim
 rate; at 70% the pass repeats every second instead, until three projections stay
-at or below 50%. A skipped pass leaves this pressure mode. The socket dump covers only the backend's network namespace: a
+at or below 50%. A skipped pass retains the last pressure observation but does
+not schedule pressure retries. Repeated skips back off from the fallback
+interval to at most five minutes before accessing maps or procfs again; a
+successful pass resets the backoff. Recovery-cache expiry continues separately.
+The socket dump covers only the backend's network namespace: a
 pass is skipped and reported as `foreign_network_namespace` while any process
 uses another one. Namespaces referenced only by a file descriptor or bind mount
 are not detected. A kernel without UDP socket diagnostics
@@ -52,6 +76,15 @@ LRU behaviour. Connected peer state uses non-cloned socket
 storage when the map type and helper are available, independently of release
 support, because the kernel frees it with the socket. Otherwise it uses
 cookie-keyed peer maps. Coarse-time objects retain a precise-time fallback.
+
+Integrations can request UDP destroy notifications with
+`UDPRecoverySchedule.EnableDestroyNotifications`. Actual event delivery must
+pass verification. Positive cookie evidence reclaims indexed state without a
+process namespace scan, including while liveness reconciliation is blocked.
+Probe or reader failure retains scanning; the release-ring path takes priority.
+Notifications cover their subscribed namespace and may be lost, so unindexed
+state and missed events still need the watchdog. See
+[UDP reclaim measurements](design/udp-reclaim-measurements.md) for costs.
 
 Optional getpeername hooks restore the original peer of connected sockets. If
 their load or attachment is rejected, interception remains available with the
@@ -95,6 +128,15 @@ traffic is excluded using ingress-interface metadata. Shared traffic is selected
 at configured ingress interfaces. Both cross an owned delivery link into a
 private network namespace, where transparent listeners receive the original
 TCP/UDP IP addresses and ports.
+
+`TCConfig.BypassMarks` matches `skb->mark` on local egress and bypasses before
+packet parsing or action policy. It does not apply to shared ingress traffic.
+`TCConfig.FilterNetns` can restrict local egress to sockets whose namespace
+cookie matches the configured listener namespace. The guard uses the originating
+socket (`skb->sk`), not the private delivery namespace, and is inserted only
+when requested. It requires `bpf_get_netns_cookie` for TC classifiers and
+`SO_NETNS_COOKIE`; unsupported kernels fail preparation rather than widening
+the selected scope.
 
 ### Namespace and delivery
 
