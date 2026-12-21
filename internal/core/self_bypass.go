@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	CiliumEBPF "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -1331,7 +1332,7 @@ func (b *SelfBypass) registerSocket(rawConn syscall.RawConn) (SocketRegistration
 	if b.storageActive && b.storage != nil {
 		storageErr := control.Raw(rawConn, func(fd uintptr) error {
 			key := int32(fd)
-			return b.storage.Update(&key, &value, CiliumEBPF.UpdateAny)
+			return updateMap(b.storage.FD(), unsafe.Pointer(&key), unsafe.Pointer(&value))
 		})
 		if storageErr == nil {
 			// Address-hook mode without sock_release still owns a cookie shadow.
@@ -1353,7 +1354,7 @@ func (b *SelfBypass) registerSocket(rawConn syscall.RawConn) (SocketRegistration
 	if err != nil {
 		return SocketRegistration{}, E.Cause(err, "read socket cookie for eBPF self-bypass")
 	}
-	err = b.sockets.Update(&cookie, &value, CiliumEBPF.UpdateAny)
+	err = updateMap(b.sockets.FD(), unsafe.Pointer(&cookie), unsafe.Pointer(&value))
 	if errors.Is(err, unix.E2BIG) {
 		b.reclaimAttempts.Add(1)
 		b.reclaimLastAt.Store(time.Now().UnixNano())
@@ -1363,7 +1364,7 @@ func (b *SelfBypass) registerSocket(rawConn syscall.RawConn) (SocketRegistration
 			b.reclaimFailures.Add(1)
 		}
 		if reclaimed > 0 {
-			err = b.sockets.Update(&cookie, &value, CiliumEBPF.UpdateAny)
+			err = updateMap(b.sockets.FD(), unsafe.Pointer(&cookie), unsafe.Pointer(&value))
 		}
 	}
 	if err != nil {
@@ -1456,8 +1457,8 @@ func (b *SelfBypass) UnregisterSocket(registration SocketRegistration) error {
 	if b.sockets == nil {
 		return nil
 	}
-	if err := b.sockets.Delete(&registration.Cookie); err != nil {
-		if errors.Is(err, CiliumEBPF.ErrKeyNotExist) || errors.Is(err, unix.ENOENT) {
+	if err := deleteMap(b.sockets.FD(), unsafe.Pointer(&registration.Cookie)); err != nil {
+		if errors.Is(err, unix.ENOENT) {
 			return nil
 		}
 		return E.Cause(err, "unregister eBPF self-bypass socket")
@@ -1473,35 +1474,93 @@ const selfBypassProbePort = 9
 // post-attach probe to fail.
 var selfBypassOwner = selfBypassOwnerTGID
 
+// initialPIDNamespaceInode is PROC_PID_INIT_INO, the fixed inode of the initial
+// PID namespace.
+const initialPIDNamespaceInode = 0xEFFFFFFC
+
 // selfBypassOwnerTGID returns the thread-group id the metadata hooks compare
 // against. bpf_get_current_pid_tgid returns the kernel (initial namespace) TGID.
-// NSpid exposes that value as its first field when the process is in a nested
-// PID namespace; kernels without PID namespace support omit the field and use
-// os.Getpid().
-// This avoids depending on /proc/*/ns/pid, which Android kernels may omit even
-// for a process that can otherwise use cgroup BPF.
+// NSpid starts at the PID namespace of the procfs mount, so a nested namespace
+// with its own /proc (containers, WSL) never shows that value there. Ask the
+// kernel through BPF in that case, and report an error rather than an id no
+// hook can match when it cannot answer.
+//
+// Android kernels may omit /proc/*/ns/pid even for a process that can otherwise
+// use cgroup BPF. NSpid is then the only source, and kernels without PID
+// namespace support omit that too and use os.Getpid().
 func selfBypassOwnerTGID() (uint32, error) {
-	pid := os.Getpid()
-	if status, err := os.ReadFile("/proc/self/status"); err == nil {
-		for _, line := range strings.Split(string(status), "\n") {
-			if !strings.HasPrefix(line, "NSpid:") {
-				continue
-			}
-			fields := strings.Fields(line[len("NSpid:"):])
-			if len(fields) > 0 {
-				parsed, parseErr := strconv.Atoi(fields[0])
-				if parseErr != nil {
-					return 0, E.Cause(parseErr, "parse process kernel TGID")
-				}
-				pid = parsed
-			}
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		status = nil
+	}
+	return resolveSelfBypassOwnerTGID(os.Getpid(), string(status), inNestedPIDNamespace(), kernelCurrentTGID)
+}
+
+func resolveSelfBypassOwnerTGID(pid int, status string, nested bool, kernelTGID func() (uint32, error)) (uint32, error) {
+	var namespacePIDs []string
+	for _, line := range strings.Split(status, "\n") {
+		if value, found := strings.CutPrefix(line, "NSpid:"); found {
+			namespacePIDs = strings.Fields(value)
 			break
 		}
+	}
+	if nested {
+		tgid, err := kernelTGID()
+		if err == nil {
+			return tgid, nil
+		}
+		// More than one field means that /proc belongs to an outer namespace,
+		// whose first id is the best remaining candidate.
+		if len(namespacePIDs) < 2 {
+			return 0, E.Cause(err, "resolve kernel TGID from a nested PID namespace")
+		}
+	}
+	if len(namespacePIDs) > 0 {
+		parsed, err := strconv.Atoi(namespacePIDs[0])
+		if err != nil {
+			return 0, E.Cause(err, "parse process kernel TGID")
+		}
+		pid = parsed
 	}
 	if pid <= 0 || pid > math.MaxInt32 {
 		return 0, E.New("process id out of range: ", pid)
 	}
 	return uint32(pid), nil
+}
+
+// inNestedPIDNamespace reports whether this process is known to run outside
+// the initial PID namespace.
+func inNestedPIDNamespace() bool {
+	var stat unix.Stat_t
+	if err := unix.Stat("/proc/self/ns/pid", &stat); err != nil {
+		return false
+	}
+	return stat.Ino != initialPIDNamespaceInode
+}
+
+// kernelCurrentTGID runs a program once in the context of this process and
+// returns the TGID that BPF helpers observe for it.
+func kernelCurrentTGID() (uint32, error) {
+	program, err := CiliumEBPF.NewProgram(&CiliumEBPF.ProgramSpec{
+		Type: CiliumEBPF.RawTracepoint,
+		Instructions: asm.Instructions{
+			asm.FnGetCurrentPidTgid.Call(),
+			asm.RSh.Imm(asm.R0, 32),
+			asm.Return(),
+		},
+	})
+	if err != nil {
+		return 0, E.Cause(err, "load kernel TGID probe")
+	}
+	defer program.Close()
+	tgid, err := program.Run(&CiliumEBPF.RunOptions{})
+	if err != nil {
+		return 0, E.Cause(err, "run kernel TGID probe")
+	}
+	if tgid == 0 || tgid > math.MaxInt32 {
+		return 0, E.New("kernel TGID out of range: ", tgid)
+	}
+	return tgid, nil
 }
 
 // verifyOwnerMetadata checks on the running kernel that every requested hook

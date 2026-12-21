@@ -100,6 +100,18 @@ source is that interface's address. An IPv4 loopback route is installed first
 for unbound sockets. Owned routes use protocol 83. Consumers reconcile them on
 interface and address changes.
 
+At most 64 interfaces get a route per prefix, so a PPPoE concentrator or a
+container host does not grow the local table by a route for each session or
+network. Beyond that the interface public destinations leave through comes
+first, then physical interfaces, then PPP and tunnels, then bridges, veth and
+the like. A socket bound to an interface left out is routed as if the prefix had
+no interface routes. An equal route someone else installed is used as it is and
+never replaced or removed.
+
+Reconciliation has the kernel select the owned routes (Linux 4.20), so its cost
+does not depend on the size of the routing tables, and it changes nothing on the
+word of a listing the kernel reports as interrupted.
+
 ### Existing hook owners
 
 Multi-program attachment is preferred. Legacy exclusive attachment is attempted
@@ -167,6 +179,16 @@ and programs before trying TCX ingress, then clsact ingress. Veth uses the same
 TCX/clsact fallback. A failed setup of that chain rolls back the pair before
 trying veth. Link selection alone is not evidence of a measured performance gain.
 
+The host end takes no part in the host's routing. It is up but kept dormant (RFC
+2863 link mode), so it never reports `IFF_RUNNING`: IPv6 address configuration
+does not start on it, and DHCP clients and network managers, which wait for a
+carrier, leave it alone. Before that, the kernel gave it `fe80::/64` and
+`ff00::/8` routes, and a client that manages every interface could give it a
+`169.254.0.0/16` address and a default route, which sent the host's traffic into
+the private namespace. Redirect helpers and the drivers do not look at the link
+mode. Repair removes any address or route found on the link, and
+`IsTCDeliveryInterface` lets consumers that follow the default interface skip it.
+
 Veth ends get explicit locally administered MAC addresses. If udev manages the
 host namespace, setup waits up to three seconds for host-end processing before
 configuring neighbors and sysctls. Health checks detect changed peer addresses
@@ -194,8 +216,8 @@ changing the delivered packet tuple.
 
 Native netkit uses a separate private-entry lookup object. Its frozen gate
 contains the private peer ifindex and network generation. The primary hook
-accepts only the trusted delivery marker after assignment publication; the
-namespace hook requires that ingress and the current generation before choosing
+accepts only frames the selecting programs marked, whether or not their
+assignment is published yet; the namespace hook requires that ingress and the current generation before choosing
 a TCP or UDP listener. This replaces the UDP five-tuple HASH lookup with a
 single-entry ARRAY lookup. A network handover revokes the old gate and creates
 a new pair, preventing queued packets on a retired entry from matching a new
@@ -219,13 +241,19 @@ concurrent publication and network-generation changes have separate tests.
 Closing a consumer session releases its UDP assignment instead of deleting
 it. The record stays readable for datagrams delivered before the close, and
 its release mark makes the next packet of the tuple republish it under a new
-generation; maintenance reclaims a record that stays released for two seconds.
+generation; maintenance reclaims a record that stays released for two seconds,
+or for 1.25 once a quarter of the map waits for that. Released records queue in
+release order, so short flows are reclaimed as fast as they end and not only
+when the bounded map scan reaches them. Where the kernel has an atomic lookup
+and delete for hash maps (5.14), a record is taken out and put back if a packet
+used or replaced it meanwhile; older kernels fence it with a claim first.
 A deletion at close lost a reopening session's first datagram, and the
 kernel's one-second activity coalescing cannot reveal such a packet to a
 delayed delete. Packets that find a userspace retirement claim, a sibling CPU
 publishing the same socket's tuple, or a retiring return route are delivered
-rather than dropped: the TC listener lookup does not depend on the UDP mirror,
-and a retiring route is replaced by a new incarnation that the reclaimer's
+rather than dropped: neither the TC listener lookup nor netkit's private lookup
+depends on the UDP mirror, the consumer waits briefly for a record that is still
+being published, and a retiring route is replaced by a new incarnation that the reclaimer's
 generation recheck leaves alone. Steady UDP packets consult the claim map only
 when they refresh the activity stamp, at most once per second per flow.
 

@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 
+	core "github.com/MiChongs/sing-ebpf/internal/core"
 	"github.com/sagernet/netlink"
 	E "github.com/sagernet/sing/common/exceptions"
 	"golang.org/x/sys/unix"
@@ -59,9 +60,7 @@ func localnetRestoreRoute(interfaceIndex int, interfaceName string) netlink.Rout
 
 // listLocalnetRestores returns the records of every interface.
 func listLocalnetRestores() ([]netlink.Route, error) {
-	routes, err := netlink.RouteListFiltered(unix.AF_INET,
-		&netlink.Route{Table: localnetRestoreTable, Protocol: localnetRestoreProtocol},
-		netlink.RT_FILTER_TABLE|netlink.RT_FILTER_PROTOCOL)
+	routes, err := core.ListRoutes(unix.AF_INET, localnetRestoreTable, localnetRestoreProtocol)
 	if err != nil {
 		return nil, E.Cause(err, "list route_localnet restore records")
 	}
@@ -87,6 +86,17 @@ func recordLocalnetRestore(interfaceName string) error {
 		return E.Cause(err, "find interface ", interfaceName)
 	}
 	route := localnetRestoreRoute(link.Attrs().Index, interfaceName)
+	existing, err := core.ListRoutes(unix.AF_INET, localnetRestoreTable, 0)
+	if err != nil {
+		return E.Cause(err, "check route_localnet restore record for ", interfaceName)
+	}
+	for _, other := range existing {
+		// Replacing would take over a route another program keeps in the table.
+		if other.Protocol != localnetRestoreProtocol && other.Priority == route.Priority &&
+			other.Dst != nil && other.Dst.String() == route.Dst.String() {
+			return E.New("route_localnet restore record for ", interfaceName, " collides with a foreign route")
+		}
+	}
 	if err = netlink.RouteReplace(&route); err != nil {
 		return E.Cause(err, "record route_localnet restore for ", interfaceName)
 	}
@@ -155,7 +165,8 @@ func ReclaimSharedRewriteLocalnet() error {
 func reclaimLocalnetRestore(route netlink.Route) error {
 	index, loaded := localnetRestoreInterfaceIndex(route)
 	if !loaded {
-		return deleteLocalnetRestore(route)
+		// Not a record: another program uses the same table and protocol.
+		return nil
 	}
 	link, err := netlink.LinkByIndex(index)
 	if err != nil {
