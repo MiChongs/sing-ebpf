@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	CiliumEBPF "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -1331,7 +1332,7 @@ func (b *SelfBypass) registerSocket(rawConn syscall.RawConn) (SocketRegistration
 	if b.storageActive && b.storage != nil {
 		storageErr := control.Raw(rawConn, func(fd uintptr) error {
 			key := int32(fd)
-			return b.storage.Update(&key, &value, CiliumEBPF.UpdateAny)
+			return updateMap(b.storage.FD(), unsafe.Pointer(&key), unsafe.Pointer(&value))
 		})
 		if storageErr == nil {
 			// Address-hook mode without sock_release still owns a cookie shadow.
@@ -1353,7 +1354,7 @@ func (b *SelfBypass) registerSocket(rawConn syscall.RawConn) (SocketRegistration
 	if err != nil {
 		return SocketRegistration{}, E.Cause(err, "read socket cookie for eBPF self-bypass")
 	}
-	err = b.sockets.Update(&cookie, &value, CiliumEBPF.UpdateAny)
+	err = updateMap(b.sockets.FD(), unsafe.Pointer(&cookie), unsafe.Pointer(&value))
 	if errors.Is(err, unix.E2BIG) {
 		b.reclaimAttempts.Add(1)
 		b.reclaimLastAt.Store(time.Now().UnixNano())
@@ -1363,7 +1364,7 @@ func (b *SelfBypass) registerSocket(rawConn syscall.RawConn) (SocketRegistration
 			b.reclaimFailures.Add(1)
 		}
 		if reclaimed > 0 {
-			err = b.sockets.Update(&cookie, &value, CiliumEBPF.UpdateAny)
+			err = updateMap(b.sockets.FD(), unsafe.Pointer(&cookie), unsafe.Pointer(&value))
 		}
 	}
 	if err != nil {
@@ -1456,8 +1457,8 @@ func (b *SelfBypass) UnregisterSocket(registration SocketRegistration) error {
 	if b.sockets == nil {
 		return nil
 	}
-	if err := b.sockets.Delete(&registration.Cookie); err != nil {
-		if errors.Is(err, CiliumEBPF.ErrKeyNotExist) || errors.Is(err, unix.ENOENT) {
+	if err := deleteMap(b.sockets.FD(), unsafe.Pointer(&registration.Cookie)); err != nil {
+		if errors.Is(err, unix.ENOENT) {
 			return nil
 		}
 		return E.Cause(err, "unregister eBPF self-bypass socket")
