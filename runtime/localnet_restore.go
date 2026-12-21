@@ -86,6 +86,17 @@ func recordLocalnetRestore(interfaceName string) error {
 		return E.Cause(err, "find interface ", interfaceName)
 	}
 	route := localnetRestoreRoute(link.Attrs().Index, interfaceName)
+	existing, err := core.ListRoutes(unix.AF_INET, localnetRestoreTable, 0)
+	if err != nil {
+		return E.Cause(err, "check route_localnet restore record for ", interfaceName)
+	}
+	for _, other := range existing {
+		// Replacing would take over a route another program keeps in the table.
+		if other.Protocol != localnetRestoreProtocol && other.Priority == route.Priority &&
+			other.Dst != nil && other.Dst.String() == route.Dst.String() {
+			return E.New("route_localnet restore record for ", interfaceName, " collides with a foreign route")
+		}
+	}
 	if err = netlink.RouteReplace(&route); err != nil {
 		return E.Cause(err, "record route_localnet restore for ", interfaceName)
 	}
@@ -154,7 +165,8 @@ func ReclaimSharedRewriteLocalnet() error {
 func reclaimLocalnetRestore(route netlink.Route) error {
 	index, loaded := localnetRestoreInterfaceIndex(route)
 	if !loaded {
-		return deleteLocalnetRestore(route)
+		// Not a record: another program uses the same table and protocol.
+		return nil
 	}
 	link, err := netlink.LinkByIndex(index)
 	if err != nil {
