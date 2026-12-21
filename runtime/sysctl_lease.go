@@ -122,14 +122,24 @@ func claimSharedRewriteLocalnet(interfaceName string, lease **core.InstanceLease
 	switch {
 	case changed:
 		restore = "0"
+		// The lease dies with the process; the record does not. Without it a
+		// crash leaves the setting enabled for good. The data plane works
+		// without the record, so failing to write it does not fail the claim.
+		_ = recordLocalnetRestore(interfaceName)
 	case *lease != nil:
 		restore = (*lease).Value()
 	default:
 		restore = inheritedTCSysctlRestore(key)
+		if restore == tcSysctlLeaseNoRestore && lastTCSysctlLease(key, nil) {
+			// A runtime that enabled the setting is gone without restoring it.
+			if recorded, recordErr := localnetRestoreRecorded(interfaceName); recordErr == nil && recorded {
+				restore = "0"
+			}
+		}
 	}
 	if err = renewTCSysctlLease(key, lease, restore); err != nil {
 		if changed && *lease == nil {
-			return E.Errors(err, restoreSharedRewriteLocalnet(interfaceName))
+			return E.Errors(err, restoreSharedRewriteLocalnet(interfaceName), forgetLocalnetRestore(interfaceName))
 		}
 		return err
 	}
@@ -150,6 +160,9 @@ func releaseSharedRewriteLocalnet(interfaceName string, lease **core.InstanceLea
 	defer mutex.Close()
 	if (*lease).Value() != tcSysctlLeaseNoRestore && lastTCSysctlLease(key, *lease) {
 		if err = restoreSharedRewriteLocalnet(interfaceName); err != nil {
+			return err
+		}
+		if err = forgetLocalnetRestore(interfaceName); err != nil {
 			return err
 		}
 	}
